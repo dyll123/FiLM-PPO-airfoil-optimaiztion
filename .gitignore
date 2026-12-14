@@ -214,11 +214,52 @@ results/
 system_check.log
 training_log*.txt
 
-# Trained models (large files)
-models/*.zip
-models/*.pth
-models/*.h5
-models/*.pkl
+# Keep experiments local. Only the input design is versioned.
+/models/**
+!/models/README.md
+outputs/
+checkpoints/
+runs/
+tensorboard/
+events.out.tfevents.*
+*.zip
+*.rar
+*.7z
+*.tar*
+*.gz
+*.pt
+*.pth
+*.ckpt
+*.h5
+*.pkl
+*.npy
+*.npz
+*.onnx
+*.safetensors
+*.csv
+!/configs/ablation_conditions.csv
+*.json
+*.jsonl
+*.ndjson
+*.xlsx
+*.dat
+*.msh
+*.cas
+*.trn
+*.out
+*.exe
+*.dll
+*.png
+*.pdf
+*.svg
+*.docx
+*.pptx
+*.pem
+*.key
+.env.*
+*.local
+/cleanup_audit/
+/airfoil_fluent_batch_server/
 
 # Development and temporary files
 archive/

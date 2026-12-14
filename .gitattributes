@@ -1,0 +1,9 @@
+* text=auto
+*.py text eol=lf
+*.md text eol=lf
+*.ps1 text eol=crlf
+*.txt text eol=lf
+.gitattributes text eol=lf
+.gitignore text eol=lf
+# Preserve the registered CSV byte-for-byte, including its BOM and CRLF.
+configs/ablation_conditions.csv -text whitespace=cr-at-eol

@@ -1,21 +1,28 @@
+import argparse
 import json
 import math
 import os
 from dataclasses import asdict
-from typing import Dict, List, Optional, Sequence, Tuple
+from pathlib import Path
+from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
 import matplotlib.pyplot as plt
 import numpy as np
 import torch
 from gymnasium.wrappers import RecordEpisodeStatistics
 from stable_baselines3 import PPO
-from stable_baselines3.common.callbacks import BaseCallback
+from stable_baselines3.common.callbacks import BaseCallback, CallbackList, CheckpointCallback
 from stable_baselines3.common.monitor import Monitor
 from stable_baselines3.common.vec_env import DummyVecEnv
 
 from src.optimization.conditional_policy import (
+    POLICY_MODEL_NAMES,
+    BetaOnlyExtractor,
+    build_beta_policy_kwargs,
     build_concat_policy_kwargs,
     build_film_policy_kwargs,
+    build_matched_concat_policy_kwargs,
+    initialize_neutral_film,
 )
 from src.optimization.multi_objective_env import EpisodeCondition, MultiObjectiveAirfoilEnv, ObjectiveWeights
 from src.optimization.selection import (
@@ -25,6 +32,7 @@ from src.optimization.selection import (
     result_selection_components,
     result_selection_score,
 )
+from src.optimization.sb3_checkpoint import load_ppo_checkpoint
 from src.utils.plot_config import configure_publication_plots, save_publication_figure
 
 
@@ -56,6 +64,32 @@ def progress_iter(iterable, total: Optional[int] = None, desc: Optional[str] = N
     return tqdm(iterable, total=total, desc=desc, **kwargs)
 
 
+def collect_aero_fields(objectives: Dict) -> Dict:
+    """Keep a missing solver flag distinct from a reported failure."""
+    metadata = objectives.get("aero_metadata") or []
+    flags = [item.get("converged") for item in metadata]
+    converged = None
+    if any(flag is False for flag in flags):
+        converged = False
+    elif flags and all(flag is True for flag in flags):
+        converged = True
+    return {
+        "aero_valid": objectives.get("aero_valid"),
+        "aero_converged": converged,
+        "aero_failure_reason": objectives.get("aero_failure_reason") or None,
+    }
+
+
+def termination_reason(terminated: bool, truncated: bool) -> str:
+    if terminated and truncated:
+        return "no_improvement_and_step_limit"
+    if truncated:
+        return "step_limit"
+    if terminated:
+        return "no_improvement"
+    return "running"
+
+
 class TrainingLoggerCallback(BaseCallback):
     def __init__(self, eval_env: MultiObjectiveAirfoilEnv, eval_condition: EpisodeCondition, eval_freq: int = 10000, verbose: int = 0):
         super().__init__(verbose)
@@ -65,13 +99,30 @@ class TrainingLoggerCallback(BaseCallback):
         self.episode_rewards: List[float] = []
         self.episode_lengths: List[int] = []
         self.eval_history: List[Dict] = []
+        self.episode_audit: List[Dict] = []
+        self._episode_calls: Dict[int, List[Dict]] = {}
 
     def _on_step(self) -> bool:
         infos = self.locals.get("infos", [])
-        for info in infos:
+        for index, info in enumerate(infos):
+            calls = self._episode_calls.setdefault(index, [])
+            if "reset_aero_objectives" in info:
+                calls.append(collect_aero_fields(info["reset_aero_objectives"]))
+            calls.append(collect_aero_fields(info.get("objectives", {})))
             if "episode" in info:
                 self.episode_rewards.append(float(info["episode"]["r"]))
                 self.episode_lengths.append(int(info["episode"]["l"]))
+                self.episode_audit.append({
+                    "condition": info.get("condition", {}).get("name"),
+                    "end_step": int(self.num_timesteps),
+                    "termination_reason": termination_reason(info.get("terminated"), info.get("truncated")),
+                    "calls_including_reset": len(calls),
+                    "valid": [item["aero_valid"] for item in calls],
+                    "converged": [item["aero_converged"] for item in calls],
+                    "failure_reasons": {str(i): item["aero_failure_reason"]
+                                        for i, item in enumerate(calls) if item["aero_failure_reason"]},
+                })
+                del self._episode_calls[index]
 
         if self.eval_freq > 0 and self.n_calls % self.eval_freq == 0:
             result = evaluate_policy_once(
@@ -157,16 +208,15 @@ def build_condition_pool(
     baseline_target_cl: float,
     weight_pairs: Optional[Sequence[Sequence[float]]] = None,
     target_cl_scale_factors: Sequence[float] = (0.92, 0.96, 1.00, 1.04, 1.08),
-    area_ratio_pairs: Sequence[Sequence[float]] = ((0.975, 1.035), (0.985, 1.025), (0.995, 1.015)),
+    area_ratio_pairs: Sequence[Sequence[float]] = ((1.00, 1.02), (1.01, 1.03), (1.02, 1.04)),
 ) -> List[EpisodeCondition]:
     if weight_pairs is None:
         weight_pairs = (
             (0.90, 0.10),
-            (0.80, 0.20),
             (0.70, 0.30),
-            (0.60, 0.40),
             (0.50, 0.50),
-            (0.40, 0.60),
+            (0.30, 0.70),
+            (0.10, 0.90),
         )
 
     pool: List[EpisodeCondition] = []
@@ -190,16 +240,19 @@ def build_condition_pool(
 
 
 def build_default_condition_pool(baseline_target_cl: float) -> List[EpisodeCondition]:
-    # Compact feasibility pool: 3 target-Cl levels x 3 weight pairs x 2 area ranges = 18 conditions.
+    # Preference-identifiable grid: 9 target-Cl levels x 5 weight pairs x
+    # 3 target-area requirements = 135 conditions.
     return build_condition_pool(
         baseline_target_cl=baseline_target_cl,
         weight_pairs=[
-            (0.80, 0.20),
-            (0.60, 0.40),
-            (0.40, 0.60),
+            (0.90, 0.10),
+            (0.70, 0.30),
+            (0.50, 0.50),
+            (0.30, 0.70),
+            (0.10, 0.90),
         ],
-        target_cl_scale_factors=(0.96, 1.00, 1.04),
-        area_ratio_pairs=((0.975, 1.035), (0.995, 1.015)),
+        target_cl_scale_factors=(0.96, 0.97, 0.98, 0.99, 1.00, 1.01, 1.02, 1.03, 1.04),
+        area_ratio_pairs=((1.00, 1.02), (1.01, 1.03), (1.02, 1.04)),
     )
 
 
@@ -208,10 +261,10 @@ def select_default_eval_condition(condition_pool: Sequence[EpisodeCondition], ba
         cond
         for cond in condition_pool
         if abs(cond.target_cl - baseline_target_cl) < 1e-9
-        and abs(cond.ld_ratio - 0.60) < 1e-9
-        and abs(cond.area - 0.40) < 1e-9
-        and abs(cond.area_min_ratio - 0.975) < 1e-9
-        and abs(cond.area_max_ratio - 1.035) < 1e-9
+        and abs(cond.ld_ratio - 0.50) < 1e-9
+        and abs(cond.area - 0.50) < 1e-9
+        and abs(cond.area_min_ratio - 1.01) < 1e-9
+        and abs(cond.area_max_ratio - 1.03) < 1e-9
     )
 
 
@@ -224,6 +277,11 @@ def make_env(
     area_reward_objective_cap: Optional[float] = None,
     reward_mode: str = "weighted-sum",
     q_area_constraint_floor: float = DEFAULT_Q_AREA_SELECTION_FLOOR,
+    design_score_quality_floor: float = 0.50,
+    constraint_combination: str = "multiplicative",
+    cl_violation_penalty: float = 25.0,
+    area_violation_penalty: float = 25.0,
+    cl_gate_power: float = 2.0,
     action_scale: float = 0.005,
     random_start: bool = False,
     reset_noise_scale: float = 0.0,
@@ -232,11 +290,15 @@ def make_env(
         weights=weights or ObjectiveWeights(ld_ratio=0.7, area=0.3),
         cst_order=6,
         pareto_tracking=True,
-        gamma_cl=80.0,
+        retain_solution_history=not training,
+        gamma_cl=1.0,
+        cl_gate_power=cl_gate_power,
+        cl_gate_min=0.05,
         cl_tolerance_rel=0.02,
-        area_min_ratio=0.98,
+        area_min_ratio=1.01,
         area_max_ratio=1.03,
-        area_score_scale=0.20,
+        area_score_scale=1.00,
+        area_gate_min=0.05,
         area_reward_low=30.0,
         area_reward_high=50.0,
         area_reward_outside_max=25.0,
@@ -246,11 +308,17 @@ def make_env(
         q_area_constraint_floor=q_area_constraint_floor,
         alpha_ld=1.0,
         alpha_area=1.0,
+        design_score_quality_floor=design_score_quality_floor,
+        constraint_combination=constraint_combination,
+        cl_violation_penalty=cl_violation_penalty,
+        area_violation_penalty=area_violation_penalty,
+        design_alpha_index=0,
         max_steps=40,
         max_pareto_size=300,
         add_pareto_bonus=False,
         condition_pool=condition_pool,
         sample_condition_on_reset=sample_condition_on_reset,
+        balanced_condition_sampling=bool(training),
         include_condition_in_observation=include_condition_in_observation,
         param_margin=0.08,
         action_scale=action_scale,
@@ -269,7 +337,7 @@ def summarize_reward_config(env: MultiObjectiveAirfoilEnv) -> Dict:
             "reset_noise_scale": float(getattr(env, "reset_noise_scale", 0.0)),
         },
         "ld_normalization": {
-            "ld_objective": "L/D at design_alpha, not multi-alpha mean",
+            "ld_objective": "single-point L/D at alpha=4 degrees",
             "design_alpha_index": int(env.design_alpha_index),
             "design_alpha": float(env.cruise_alphas[env.design_alpha_index])
             if 0 <= int(env.design_alpha_index) < len(env.cruise_alphas)
@@ -279,27 +347,52 @@ def summarize_reward_config(env: MultiObjectiveAirfoilEnv) -> Dict:
             "ld_clip_max": float(env.ld_clip_max),
             "reward_low": float(env.reward_low),
             "reward_high": float(env.reward_high),
+            "formal_quality": "ld_norm01 in [0, 1]",
         },
         "reward_weights": {
             "reward_mode": str(getattr(env, "reward_mode", "weighted-sum")),
             "alpha_ld": float(env.alpha_ld),
             "alpha_area": float(env.alpha_area),
+            "design_score_quality_floor": float(env.design_score_quality_floor),
+            "constraint_combination": str(env.constraint_combination),
+            "cl_violation_penalty": float(env.cl_violation_penalty),
+            "area_violation_penalty": float(env.area_violation_penalty),
             "q_area_constraint_floor": float(getattr(env, "q_area_constraint_floor", DEFAULT_Q_AREA_SELECTION_FLOOR)),
-            "area_score_scale": float(env.area_score_scale),
+            "area_gate_scale": float(env.area_score_scale),
+            "area_gate_min": float(env.area_gate_min),
             "area_reward_low": float(getattr(env, "area_reward_low", 0.0)),
             "area_reward_high": float(getattr(env, "area_reward_high", env.reward_high)),
             "area_reward_outside_max": float(getattr(env, "area_reward_outside_max", 0.0)),
-            "area_reward_inside_gamma": float(getattr(env, "area_reward_inside_gamma", 1.0)),
+            "area_reward_inside_gamma_legacy_unused": float(getattr(env, "area_reward_inside_gamma", 1.0)),
             "area_reward_objective_cap": (
                 None if getattr(env, "area_reward_objective_cap", None) is None else float(env.area_reward_objective_cap)
             ),
-            "area_preference": "inside interval increases by power-law shaping; outside interval is capped below the inside minimum and smoothly decays",
+            "area_quality": "inside target interval: max(0, 1 - ((area-target_area)/half_width)^2)",
+            "area_preference": "track the requested interval midpoint; interval membership is enforced by an independent smooth gate",
             "design_score": (
                 "if Cl feasible and q_area >= floor, optimize raw L/D; otherwise recover Cl/area feasibility"
                 if str(getattr(env, "reward_mode", "weighted-sum")) == "constrained-ld"
-                else "gate_cl * weighted_sum"
+                else (
+                    "reward_high * (design_score_quality_floor + "
+                    "(1-design_score_quality_floor) * scalarized_quality) - "
+                    "cl_violation_penalty * normalized_cl_violation - "
+                    "area_violation_penalty * normalized_area_violation"
+                    if str(getattr(env, "constraint_combination", "multiplicative")) == "additive"
+                    else (
+                    "reward_high * gate_cl * gate_area * "
+                    "(design_score_quality_floor + (1-design_score_quality_floor) * "
+                    "[1 - max(w_ld*(1-q_ld), w_area*(1-q_area))/max(w_ld,w_area)])"
+                    if str(getattr(env, "reward_mode", "weighted-sum")) == "tchebycheff"
+                    else (
+                        "reward_high * gate_cl * gate_area * "
+                        "(design_score_quality_floor + "
+                        "(1-design_score_quality_floor) * weighted_quality)"
+                    )
+                    )
+                )
             ),
             "training_reward": "positive best-so-far design-score improvement plus terminal best-score bonus",
+            "markov_state": "observation includes normalized best_design_score",
         },
         "episode": {
             "max_steps": int(env.max_steps),
@@ -307,16 +400,58 @@ def summarize_reward_config(env: MultiObjectiveAirfoilEnv) -> Dict:
         },
         "constraints": {
             "cl_tolerance_rel": float(env.cl_tolerance_rel),
-            "gamma_cl": float(env.gamma_cl),
+            "cl_gate_sharpness": float(env.gamma_cl),
+            "cl_gate_power": float(env.cl_gate_power),
+            "cl_gate_min": float(env.cl_gate_min),
+            "cl_gate_formula": "gate_min + (1-gate_min)*exp(-sharpness*(max(0, abs(cl_error_rel)-tolerance)/tolerance)^cl_gate_power)",
+            "normalized_cl_violation_formula": "max(0, abs(cl_error_rel)/cl_tolerance_rel - 1)",
+            "area_gate_scale": float(env.area_score_scale),
+            "area_gate_min": float(env.area_gate_min),
+            "area_gate_formula": "gate_min + (1-gate_min)*exp(-(max(0, abs((area-target_area)/half_width)-1)/area_gate_scale)^2)",
+            "normalized_area_violation_formula": "max(0, abs((area-target_area)/half_width) - 1)",
             "track_only_feasible_pareto": bool(env.track_only_feasible),
         },
+        "condition_encoding": {
+            "order": ["target_cl_scale", "ld_preference", "target_area_ratio"],
+            "formulae": [
+                "(target_cl / baseline_cl - 1.00) / 0.04",
+                "(normalized_ld_weight - 0.50) / 0.40",
+                "(target_area_ratio - 1.02) / 0.01",
+            ],
+            "training_grid_range": [-1.0, 1.0],
+        },
+        "condition_sampling": {
+            "balanced_without_replacement": bool(getattr(env, "balanced_condition_sampling", False)),
+        },
     }
+
+
+def linear_learning_rate_schedule(
+    initial_rate: float,
+    final_rate: float,
+) -> Callable[[float], float]:
+    """Return an SB3 schedule from initial_rate to final_rate.
+
+    Stable-Baselines3 supplies progress_remaining from 1.0 at the beginning
+    to 0.0 at the end of ``learn``.
+    """
+
+    initial_rate = float(initial_rate)
+    final_rate = float(final_rate)
+    if initial_rate <= 0.0 or final_rate <= 0.0:
+        raise ValueError("Learning rates must be positive.")
+
+    def schedule(progress_remaining: float) -> float:
+        progress = float(np.clip(progress_remaining, 0.0, 1.0))
+        return float(final_rate + (initial_rate - final_rate) * progress)
+
+    return schedule
 
 
 def build_ppo_model(
     env,
     policy_kwargs: Dict,
-    learning_rate: float = 1e-4,
+    learning_rate: float | Callable[[float], float] = 1e-4,
     verbose: int = 1,
     n_steps: int = 2048,
     batch_size: int = 256,
@@ -342,6 +477,23 @@ def build_ppo_model(
     )
 
 
+def build_training_policy(architecture, train_env, analysis_env, *, condition_residual=False, **ppo_kwargs):
+    """Construct a fresh policy and apply the selected initialization exactly once."""
+    if architecture not in POLICY_MODEL_NAMES:
+        raise ValueError(f"Unknown policy architecture: {architecture}")
+    if condition_residual and architecture != "film":
+        raise ValueError("--condition-residual is only valid with --policy-architecture film")
+    if architecture == "concat-matched":
+        policy_kwargs = build_matched_concat_policy_kwargs()
+    else:
+        builder = build_beta_policy_kwargs if architecture == "beta-only" else build_film_policy_kwargs
+        policy_kwargs = builder(analysis_env, condition_residual=condition_residual)
+    model = build_ppo_model(train_env, policy_kwargs, **ppo_kwargs)
+    if architecture == "neutral-film":
+        initialize_neutral_film(model)
+    return model, policy_kwargs
+
+
 def summarize_design(
     env: MultiObjectiveAirfoilEnv,
     params: List[float],
@@ -361,14 +513,25 @@ def summarize_design(
         "reward": float(reward),
         "reward_unclipped": float(reward_components.get("reward_unclipped", reward)),
         "weighted_sum": float(reward_components.get("weighted_sum", 0.0)),
+        "weighted_quality": float(reward_components.get("weighted_quality", 0.0)),
+        "tchebycheff_quality": float(reward_components.get("tchebycheff_quality", 0.0)),
+        "scalarized_quality": float(
+            reward_components.get("scalarized_quality", reward_components.get("weighted_quality", 0.0))
+        ),
         "ld_mean": float(objectives["ld_mean"]),
         "ld_normalized": float(objectives["ld_normalized"]),
+        "ld_quality": float(objectives["ld_norm01"]),
         "ld_ratio_to_baseline": float(objectives["ld_ratio_to_baseline"]),
         "area": float(objectives["area"]),
+        "area_target": float(objectives["area_target"]),
+        "area_target_ratio": float(objectives["area_target_ratio"]),
+        "area_half_width_ratio": float(objectives["area_half_width_ratio"]),
+        "area_target_error_normalized": float(objectives["area_target_error_normalized"]),
         "area_position": float(objectives["area_position"]),
         "area_center_offset": float(objectives.get("area_center_offset", 0.0)),
         "area_distance_outside": float(objectives.get("area_distance_outside", 0.0)),
         "area_score_raw": float(objectives.get("area_score_raw", 0.0)),
+        "area_quality": float(objectives.get("area_quality", 0.0)),
         "q_area": float(objectives["q_area"]),
         "area_error_rel": float(objectives["area_error_rel"]),
         "cl_cruise": float(objectives["cl_cruise"]),
@@ -376,8 +539,11 @@ def summarize_design(
         "target_cl": float(objectives["target_cl"]),
         "cl_error_rel": float(objectives["cl_error_rel"]),
         "gate_cl": float(objectives["gate_cl"]),
+        "gate_area": float(objectives["gate_area"]),
         "gate_total": float(objectives["gate_total"]),
         "is_feasible_gate": bool(objectives["is_feasible_gate"]),
+        "is_area_feasible": bool(objectives["is_area_feasible"]),
+        "is_engineering_feasible": bool(objectives["is_engineering_feasible"]),
         "area_min": float(objectives["area_min"]),
         "area_max": float(objectives["area_max"]),
         "ld_weight": float(objectives["ld_weight"]),
@@ -396,11 +562,21 @@ def evaluate_policy_once(
     env: MultiObjectiveAirfoilEnv,
     deterministic: bool = True,
     reset_options: Optional[Dict] = None,
+    *,
+    max_aero_calls: Optional[int] = None,
 ) -> Dict:
+    """Run one trajectory. The optional single-angle call budget includes reset."""
+    if max_aero_calls is not None:
+        if type(max_aero_calls) is not int or max_aero_calls < 1:
+            raise ValueError("max_aero_calls must allow at least the reset evaluation")
+        if len(getattr(env, "cruise_alphas", (4.0,))) != 1:
+            raise ValueError("A call-limited rollout requires a single design angle")
+        initial_calls = env.aero_solver_call_count
     options = {"random_start": False}
     if reset_options:
         options.update(reset_options)
     obs, reset_info = env.reset(options=options)
+    reset_aero = collect_aero_fields(reset_info.get("objectives", {}))
     done = False
     episode_reward = 0.0
     trajectory = []
@@ -415,6 +591,9 @@ def evaluate_policy_once(
     best_selection_design = None
 
     while not done:
+        if max_aero_calls is not None and env.aero_solver_call_count - initial_calls >= max_aero_calls:
+            return dict(trajectory=trajectory, reset_aero=reset_aero, prefix_complete=False,
+                        terminated=False, truncated=False, termination_reason="budget_boundary")
         action, _ = model.predict(obs, deterministic=deterministic)
         obs, reward, terminated, truncated, info = env.step(action)
         done = terminated or truncated
@@ -432,23 +611,37 @@ def evaluate_policy_once(
             "training_reward": float(reward),
             "reward_unclipped": float(reward_components.get("reward_unclipped", design_reward)),
             "weighted_sum": float(reward_components.get("weighted_sum", 0.0)),
+            "weighted_quality": float(reward_components.get("weighted_quality", 0.0)),
             "score_improvement": float(reward_components.get("score_improvement", 0.0)),
             "terminal_best_bonus": float(reward_components.get("terminal_best_bonus", 0.0)),
             "target_cl": float(objectives["target_cl"]),
             "ld_weight": float(objectives["ld_weight"]),
             "area_weight": float(objectives["area_weight"]),
+            "design_alpha": float(objectives.get("design_alpha", 4.0)),
+            "cl_cruise": float(objectives["cl_cruise"]),
+            "cd_cruise": float(objectives["cd_cruise"]),
             "ld_mean": float(objectives["ld_mean"]),
             "ld_normalized": float(objectives["ld_normalized"]),
+            "ld_quality": float(objectives["ld_norm01"]),
             "ld_ratio_to_baseline": float(objectives["ld_ratio_to_baseline"]),
             "area": float(objectives["area"]),
+            "area_target": float(objectives["area_target"]),
+            "area_target_ratio": float(objectives["area_target_ratio"]),
+            "area_half_width_ratio": float(objectives["area_half_width_ratio"]),
+            "area_target_error_normalized": float(objectives["area_target_error_normalized"]),
             "area_position": float(objectives["area_position"]),
             "area_center_offset": float(objectives.get("area_center_offset", 0.0)),
             "area_distance_outside": float(objectives.get("area_distance_outside", 0.0)),
             "area_score_raw": float(objectives.get("area_score_raw", 0.0)),
+            "area_quality": float(objectives.get("area_quality", 0.0)),
             "q_area": float(objectives["q_area"]),
+            "gate_area": float(objectives["gate_area"]),
             "gate_total": float(objectives["gate_total"]),
             "cl_error_rel": float(objectives["cl_error_rel"]),
             "is_feasible_gate": bool(objectives["is_feasible_gate"]),
+            "is_area_feasible": bool(objectives["is_area_feasible"]),
+            "is_engineering_feasible": bool(objectives["is_engineering_feasible"]),
+            **collect_aero_fields(objectives),
             "condition": to_serializable(condition),
         }
         trajectory.append(traj_item)
@@ -470,7 +663,7 @@ def evaluate_policy_once(
             best_reward = float(design_reward)
             best_reward_design = current_design
 
-        if current_design["is_feasible_gate"] and design_reward > best_feasible_reward:
+        if current_design["is_engineering_feasible"] and design_reward > best_feasible_reward:
             best_feasible_reward = float(design_reward)
             best_feasible_design = current_design
 
@@ -491,6 +684,12 @@ def evaluate_policy_once(
 
     return {
         "condition": to_serializable(reset_info.get("condition", {})),
+        "prefix_complete": True,
+        "reset_aero": reset_aero,
+        "terminated": bool(terminated),
+        "truncated": bool(truncated),
+        "termination_reason": termination_reason(terminated, truncated),
+        "deterministic": bool(deterministic),
         "episode_reward": float(episode_reward),
         "best_ld": float(best_ld),
         "best_ld_params": best_ld_params,
@@ -598,9 +797,18 @@ def evaluate_policy_on_condition_set(
                 )
             )
         selected_designs = [r.get("reported_best_design") for r in run_list if r.get("reported_best_design")]
-        feasible_rate = float(np.mean([1.0 if d.get("is_feasible_gate") else 0.0 for d in selected_designs])) if selected_designs else 0.0
+        feasible_rate = float(
+            np.mean([1.0 if d.get("is_engineering_feasible", False) else 0.0 for d in selected_designs])
+        ) if selected_designs else 0.0
         final_step_feasible_rate = float(
-            np.mean([1.0 if r.get("final_step_objectives", {}).get("is_feasible_gate") else 0.0 for r in run_list])
+            np.mean(
+                [
+                    1.0
+                    if r.get("final_step_objectives", {}).get("is_engineering_feasible", False)
+                    else 0.0
+                    for r in run_list
+                ]
+            )
         )
         results.append(
             {
@@ -931,7 +1139,7 @@ def run_few_shot_adaptation_benchmark(
                 except Exception:
                     pass
 
-            adapted_model = PPO.load(pretrained_model_path, env=adapt_env)
+            adapted_model = load_ppo_checkpoint(pretrained_model_path, env=adapt_env)
             if restart_seed is not None:
                 try:
                     adapted_model.set_random_seed(restart_seed)
@@ -1529,72 +1737,300 @@ def plot_pareto_ld_q_area(pareto_points: List[Dict], baseline_point: Dict):
 
 
 def main():
-    os.makedirs("models", exist_ok=True)
-    os.makedirs("results", exist_ok=True)
+    parser = argparse.ArgumentParser(description="Train the revised conditional FiLM-PPO airfoil policy.")
+    parser.add_argument("--total-timesteps", type=int, default=300000)
+    parser.add_argument("--seed", type=int, required=True)
+    parser.add_argument("--run-name", default=None, help="Defaults to seed_<seed>.")
+    parser.add_argument("--results-root", default="results/reviewer_revision")
+    parser.add_argument("--models-root", default="models/reviewer_revision")
+    parser.add_argument("--eval-freq", type=int, default=25000)
+    parser.add_argument("--checkpoint-freq", type=int, default=25000)
+    parser.add_argument(
+        "--design-score-quality-floor",
+        type=float,
+        default=0.50,
+        help="Feasibility-oriented floor in gate*(floor+(1-floor)*scalarized_quality).",
+    )
+    parser.add_argument(
+        "--reward-mode",
+        choices=["weighted-sum", "tchebycheff"],
+        default="weighted-sum",
+        help="Bounded multi-objective scalarization used by the design score.",
+    )
+    parser.add_argument(
+        "--cl-gate-power",
+        type=float,
+        default=2.0,
+        help=(
+            "Power applied to the tolerance-normalized CL violation. "
+            "Use 2.0 for the legacy quadratic gate and 1.0 for the v6A "
+            "boundary-sensitive linear-exponential gate."
+        ),
+    )
+    parser.add_argument(
+        "--condition-residual",
+        action="store_true",
+        help=(
+            "Add a zero-initialized direct residual from the encoded condition "
+            "to the final FiLM features. Disabled by default for checkpoint compatibility."
+        ),
+    )
+    parser.add_argument(
+        "--constraint-combination",
+        choices=["multiplicative", "additive"],
+        default="multiplicative",
+        help="Combine feasibility and preference by the legacy gate product or v7 additive penalties.",
+    )
+    parser.add_argument(
+        "--cl-violation-penalty",
+        type=float,
+        default=25.0,
+        help="Score penalty per tolerance-normalized CL violation in additive mode.",
+    )
+    parser.add_argument(
+        "--area-violation-penalty",
+        type=float,
+        default=25.0,
+        help="Score penalty per normalized half-width outside the area interval in additive mode.",
+    )
+    parser.add_argument("--learning-rate-start", type=float, default=1e-4)
+    parser.add_argument("--learning-rate-end", type=float, default=1e-4)
+    parser.add_argument(
+        "--policy-architecture",
+        choices=list(POLICY_MODEL_NAMES),
+        default="film",
+        help=(
+            "Choose standard FiLM, FiLM with unit initial scales (neutral-film), "
+            "additive conditioning (beta-only), or parameter-matched concatenation (concat-matched)."
+        ),
+    )
+    args = parser.parse_args()
 
-    bootstrap_env = make_env(weights=ObjectiveWeights(ld_ratio=0.7, area=0.3), condition_pool=None, sample_condition_on_reset=False)
+    if args.condition_residual and args.policy_architecture != "film":
+        parser.error("--condition-residual is only valid with --policy-architecture film")
+    if args.total_timesteps <= 0:
+        raise ValueError("--total-timesteps must be positive")
+    if args.eval_freq <= 0:
+        raise ValueError("--eval-freq must be positive")
+    if args.checkpoint_freq <= 0:
+        raise ValueError("--checkpoint-freq must be positive")
+    if not 0.0 <= args.design_score_quality_floor <= 1.0:
+        raise ValueError("--design-score-quality-floor must be in [0, 1]")
+    if not np.isfinite(args.cl_gate_power) or args.cl_gate_power <= 0.0:
+        raise ValueError("--cl-gate-power must be finite and positive")
+    if not np.isfinite(args.cl_violation_penalty) or args.cl_violation_penalty < 0.0:
+        raise ValueError("--cl-violation-penalty must be finite and non-negative")
+    if not np.isfinite(args.area_violation_penalty) or args.area_violation_penalty < 0.0:
+        raise ValueError("--area-violation-penalty must be finite and non-negative")
+    if args.learning_rate_start <= 0.0 or args.learning_rate_end <= 0.0:
+        raise ValueError("Learning rates must be positive")
+    run_name = str(args.run_name or f"seed_{int(args.seed)}")
+    results_dir = Path(args.results_root) / run_name
+    models_dir = Path(args.models_root) / run_name
+    if results_dir.exists() or models_dir.exists():
+        raise FileExistsError(
+            f"Refusing to overwrite existing run '{run_name}'. "
+            "Choose a different --run-name or archive the existing directory."
+        )
+    results_dir.mkdir(parents=True, exist_ok=False)
+    models_dir.mkdir(parents=True, exist_ok=False)
+
+    design_score_quality_floor = float(args.design_score_quality_floor)
+    reward_mode = str(args.reward_mode)
+    cl_gate_power = float(args.cl_gate_power)
+    condition_residual = bool(args.condition_residual)
+    constraint_combination = str(args.constraint_combination)
+    cl_violation_penalty = float(args.cl_violation_penalty)
+    area_violation_penalty = float(args.area_violation_penalty)
+    learning_rate_start = float(args.learning_rate_start)
+    learning_rate_end = float(args.learning_rate_end)
+    policy_architecture = str(args.policy_architecture)
+    learning_rate_schedule = linear_learning_rate_schedule(
+        learning_rate_start,
+        learning_rate_end,
+    )
+
+    bootstrap_env = make_env(
+        weights=ObjectiveWeights(ld_ratio=0.7, area=0.3),
+        condition_pool=None,
+        sample_condition_on_reset=False,
+        reward_mode=reward_mode,
+        design_score_quality_floor=design_score_quality_floor,
+        constraint_combination=constraint_combination,
+        cl_violation_penalty=cl_violation_penalty,
+        area_violation_penalty=area_violation_penalty,
+        cl_gate_power=cl_gate_power,
+    )
     baseline_target_cl = float(bootstrap_env.baseline_cl)
 
-    # Compact feasibility pool: 3 target-Cl levels x 3 weight pairs x 2 area ranges = 18 conditions.
-    # This keeps all current condition types active while avoiding the sparse sampling of the 90-condition pool.
-    condition_pool = build_condition_pool(
-        baseline_target_cl=baseline_target_cl,
-        weight_pairs=[
-            (0.80, 0.20),
-            (0.60, 0.40),
-            (0.40, 0.60),
-        ],
-        target_cl_scale_factors=(0.96, 1.00, 1.04),
-        area_ratio_pairs=((0.975, 1.035), (0.995, 1.015)),
-    )
+    condition_pool = build_default_condition_pool(baseline_target_cl)
 
     eval_condition = next(
         cond
         for cond in condition_pool
         if abs(cond.target_cl - baseline_target_cl) < 1e-9
-        and abs(cond.ld_ratio - 0.60) < 1e-9
-        and abs(cond.area - 0.40) < 1e-9
-        and abs(cond.area_min_ratio - 0.975) < 1e-9
-        and abs(cond.area_max_ratio - 1.035) < 1e-9
+        and abs(cond.ld_ratio - 0.50) < 1e-9
+        and abs(cond.area - 0.50) < 1e-9
+        and abs(cond.area_min_ratio - 1.01) < 1e-9
+        and abs(cond.area_max_ratio - 1.03) < 1e-9
     )
 
-    analysis_env = make_env(condition_pool=[eval_condition], sample_condition_on_reset=False, training=False)
+    analysis_env = make_env(
+        condition_pool=[eval_condition],
+        sample_condition_on_reset=False,
+        training=False,
+        reward_mode=reward_mode,
+        design_score_quality_floor=design_score_quality_floor,
+        constraint_combination=constraint_combination,
+        cl_violation_penalty=cl_violation_penalty,
+        area_violation_penalty=area_violation_penalty,
+        cl_gate_power=cl_gate_power,
+    )
     train_env = DummyVecEnv([
-        lambda: Monitor(RecordEpisodeStatistics(make_env(condition_pool=condition_pool, sample_condition_on_reset=True, training=True)))
+        lambda: Monitor(
+            RecordEpisodeStatistics(
+                make_env(
+                    condition_pool=condition_pool,
+                    sample_condition_on_reset=True,
+                    training=True,
+                    reward_mode=reward_mode,
+                    design_score_quality_floor=design_score_quality_floor,
+                    constraint_combination=constraint_combination,
+                    cl_violation_penalty=cl_violation_penalty,
+                    area_violation_penalty=area_violation_penalty,
+                    cl_gate_power=cl_gate_power,
+                )
+            )
+        )
     ])
-    eval_env = make_env(condition_pool=[eval_condition], sample_condition_on_reset=False, training=False)
+    train_env.seed(int(args.seed))
+    eval_env = make_env(
+        condition_pool=[eval_condition],
+        sample_condition_on_reset=False,
+        training=False,
+        reward_mode=reward_mode,
+        design_score_quality_floor=design_score_quality_floor,
+        constraint_combination=constraint_combination,
+        cl_violation_penalty=cl_violation_penalty,
+        area_violation_penalty=area_violation_penalty,
+        cl_gate_power=cl_gate_power,
+    )
 
-    film_policy_kwargs = build_film_policy_kwargs(analysis_env, features_dim=128, hidden_dim=128, pi_vf_hidden=(128, 128))
+    model_filename = POLICY_MODEL_NAMES[policy_architecture]
+    model, policy_kwargs = build_training_policy(
+        policy_architecture,
+        train_env,
+        analysis_env,
+        condition_residual=condition_residual,
+        learning_rate=learning_rate_schedule,
+        verbose=1,
+        seed=int(args.seed),
+        tensorboard_log=str(results_dir / "tensorboard"),
+    )
 
-    model = build_ppo_model(train_env, film_policy_kwargs, learning_rate=1e-4, verbose=1)
+    callback = TrainingLoggerCallback(
+        eval_env=eval_env,
+        eval_condition=eval_condition,
+        eval_freq=int(args.eval_freq),
+        verbose=1,
+    )
+    checkpoint_callback = CheckpointCallback(
+        save_freq=int(args.checkpoint_freq),
+        save_path=str(models_dir / "checkpoints"),
+        name_prefix=model_filename,
+        save_replay_buffer=False,
+        save_vecnormalize=False,
+        verbose=1,
+    )
+    callbacks = CallbackList([callback, checkpoint_callback])
 
-    callback = TrainingLoggerCallback(eval_env=eval_env, eval_condition=eval_condition, eval_freq=10000, verbose=1)
+    total_timesteps = int(args.total_timesteps)
+    model.learn(total_timesteps=total_timesteps, callback=callbacks, progress_bar=True)
+    model_path = models_dir / model_filename
+    model.save(str(model_path))
 
-    total_timesteps = 200000
-    model.learn(total_timesteps=total_timesteps, callback=callback, progress_bar=True)
-    model.save("models/ppo_airfoil_conditional_film")
+    training_base_env = train_env.envs[0].unwrapped
+    condition_sample_counts = np.asarray(training_base_env.condition_sample_counts, dtype=np.int64)
+    reward_config = summarize_reward_config(analysis_env)
+    reward_config["condition_sampling"]["balanced_without_replacement"] = True
+    policy_parameter_count = int(sum(param.numel() for param in model.policy.parameters()))
+    extractor_parameter_count = int(
+        sum(param.numel() for param in model.policy.features_extractor.parameters())
+    )
+    residual_projection = getattr(
+        model.policy.features_extractor,
+        "condition_residual_projection",
+        None,
+    )
+    residual_parameter_count = int(
+        sum(param.numel() for param in residual_projection.parameters())
+    ) if residual_projection is not None else 0
 
     train_summary = {
         "total_timesteps": int(total_timesteps),
+        "seed": int(args.seed),
+        "run_name": run_name,
+        "model_path": str(model_path) + ".zip",
+        "eval_freq": int(args.eval_freq),
+        "checkpoint_freq": int(args.checkpoint_freq),
+        "learning_rate_schedule": {
+            "type": "linear",
+            "initial_rate": learning_rate_start,
+            "final_rate": learning_rate_end,
+            "sb3_progress_remaining": "1.0 at start, 0.0 at end",
+        },
+        "design_score_quality_floor": design_score_quality_floor,
+        "reward_mode": reward_mode,
+        "cl_gate_power": cl_gate_power,
+        "policy_architecture": policy_architecture,
+        "condition_residual": condition_residual,
+        "constraint_combination": constraint_combination,
+        "cl_violation_penalty": cl_violation_penalty,
+        "area_violation_penalty": area_violation_penalty,
         "condition_pool": to_serializable(condition_pool),
+        "condition_pool_size": int(len(condition_pool)),
+        "condition_sampling": {
+            "mode": "shuffled_cycle_without_replacement",
+            "total_samples": int(np.sum(condition_sample_counts)),
+            "minimum_samples_per_condition": int(np.min(condition_sample_counts)) if condition_sample_counts.size else 0,
+            "maximum_samples_per_condition": int(np.max(condition_sample_counts)) if condition_sample_counts.size else 0,
+            "counts": {
+                str(condition_pool[i].name): int(condition_sample_counts[i])
+                for i in range(min(len(condition_pool), len(condition_sample_counts)))
+            },
+        },
         "episodes": int(len(callback.episode_rewards)),
         "mean_reward_last_100": float(np.mean(callback.episode_rewards[-100:])) if callback.episode_rewards else None,
         "best_reward": float(np.max(callback.episode_rewards)) if callback.episode_rewards else None,
-        "reward_config": summarize_reward_config(analysis_env),
-        "film_policy_kwargs": to_serializable(film_policy_kwargs),
+        "reward_config": reward_config,
+        "policy_kwargs": to_serializable(policy_kwargs),
+        "film_policy_kwargs": (
+            to_serializable(policy_kwargs) if policy_architecture != "concat-matched" else None
+        ),
+        "parameter_counts": {
+            "policy_total": policy_parameter_count,
+            "features_extractor": extractor_parameter_count,
+            "condition_residual_projection": residual_parameter_count,
+        },
     }
-    with open("results/training_summary.json", "w", encoding="utf-8") as f:
+    if isinstance(model.policy.features_extractor, BetaOnlyExtractor):
+        inactive = model.policy.features_extractor.inactive_gamma_parameters
+        train_summary["parameter_counts"].update(
+            inactive_gamma=inactive, policy_effective=policy_parameter_count - inactive
+        )
+    with (results_dir / "training_summary.json").open("w", encoding="utf-8") as f:
         json.dump(to_serializable(train_summary), f, ensure_ascii=False, indent=2)
 
     history = {
         "episode_rewards": callback.episode_rewards,
         "episode_lengths": callback.episode_lengths,
+        "episode_audit": callback.episode_audit,
         "eval_history": callback.eval_history,
     }
-    with open("results/training_history.json", "w", encoding="utf-8") as f:
+    with (results_dir / "training_history.json").open("w", encoding="utf-8") as f:
         json.dump(to_serializable(history), f, ensure_ascii=False, indent=2)
 
-    print("\n========== Conditional PPO + FiLM Training Complete ==========")
+    print(f"\n========== Conditional PPO ({policy_architecture}) Training Complete ==========")
     print(f"Training condition count: {len(condition_pool)}")
     print(f"Eval target Cl: {eval_condition.target_cl:.4f}")
     print(f"Eval weights: L/D={eval_condition.ld_ratio:.3f}, Area={eval_condition.area:.3f}")
@@ -1603,193 +2039,9 @@ def main():
     if callback.episode_rewards:
         print(f"Mean reward (last 100 episodes): {np.mean(callback.episode_rewards[-100:]):.4f}")
         print(f"Best reward: {np.max(callback.episode_rewards):.4f}")
-    print("Training artifacts saved under ./results and model saved under ./models")
-    print("Run post_train_analysis.py for validation, adaptation, Pareto sampling, and figures.")
-    return
-
-    val_result = evaluate_policy_once(
-        model,
-        eval_env,
-        deterministic=True,
-        reset_options={"condition": asdict(eval_condition), "random_start": False},
-    )
-    with open("results/single_validation_result.json", "w", encoding="utf-8") as f:
-        json.dump(to_serializable(val_result), f, ensure_ascii=False, indent=2)
-
-    condition_eval = evaluate_policy_on_condition_set(model, condition_pool, repeats=3)
-    with open("results/conditional_policy_evaluation.json", "w", encoding="utf-8") as f:
-        json.dump(to_serializable(condition_eval), f, ensure_ascii=False, indent=2)
-
-    best_design = val_result["reported_best_design"]
-    with open("results/best_design_summary.json", "w", encoding="utf-8") as f:
-        json.dump(to_serializable(best_design), f, ensure_ascii=False, indent=2)
-
-    meta_test_conditions = build_meta_test_conditions(baseline_target_cl)
-    adaptation_benchmark = run_few_shot_adaptation_benchmark(
-        pretrained_model_path="models/ppo_airfoil_conditional_film",
-        pretrained_model=model,
-        test_conditions=meta_test_conditions,
-        film_policy_kwargs=film_policy_kwargs,
-        adaptation_steps=FEW_SHOT_DEFAULT_ADAPTATION_STEPS,
-        scratch_steps=5000,
-    )
-    with open("results/few_shot_adaptation_benchmark.json", "w", encoding="utf-8") as f:
-        json.dump(to_serializable(adaptation_benchmark), f, ensure_ascii=False, indent=2)
-
-    # Keep a backward-compatible single-task summary for older plotting notebooks.
-    first_task = adaptation_benchmark["tasks"][0]
-    first_task_selected = (
-        first_task.get("selected_checkpoint")
-        or first_task.get("best_few_shot")
-        or first_task["few_shot"][-1]
-    )
-    with open("results/transfer_learning_result.json", "w", encoding="utf-8") as f:
-        json.dump(
-            to_serializable(
-                {
-                    "unseen_condition": first_task["condition"],
-                    "transfer_timesteps": first_task_selected["adaptation_steps"],
-                    "selected_protocol": first_task_selected.get("protocol", "few_shot"),
-                    "selected_by": "zero_shot_or_few_shot_validation_score",
-                    "selected_validation_score": first_task_selected.get("validation_score"),
-                    "selected_checkpoint": first_task.get("selected_checkpoint_path") or first_task_selected.get("checkpoint_path"),
-                    "freeze_trainable_parameter_names": first_task["adapted_parameter_names"],
-                    "freeze_frozen_parameter_count": first_task["frozen_parameter_count"],
-                    "before_transfer": first_task["zero_shot"],
-                    "after_transfer": first_task_selected["result"],
-                }
-            ),
-            f,
-            ensure_ascii=False,
-            indent=2,
-        )
-
-    pareto_conditions = [eval_condition] + meta_test_conditions
-    pareto_env = make_env(condition_pool=pareto_conditions, sample_condition_on_reset=False, training=False)
-    pareto_rollouts_per_condition = 200
-    for condition in pareto_conditions:
-        for _ in range(pareto_rollouts_per_condition):
-            evaluate_policy_once(
-                model,
-                pareto_env,
-                deterministic=False,
-                reset_options={"condition": asdict(condition), "random_start": False},
-            )
-
-    full_pareto_front = pareto_env.recompute_pareto_front()
-    pareto_env.save_pareto_front("results/pareto_front.json", format="json")
-    pareto_env.save_pareto_front("results/pareto_front.csv", format="csv")
-
-    fig_train = plot_single_history_publication(
-        values=callback.episode_rewards,
-        xlabel="Episode",
-        ylabel="Reward (Conditional L/D + Area)",
-        title="Conditional PPO + FiLM Training Progress",
-        moving_average_window=50 if len(callback.episode_rewards) >= 50 else None,
-        show_raw_label=True,
-    )
-    save_publication_figure(fig_train, "results/training_history", formats=["pdf", "png"])
-    plt.close(fig_train)
-
-    baseline_design_score = get_design_score_at_reset(analysis_env, eval_condition)
-    fig_eval_diag = plot_eval_diagnostic_publication(
-        callback.eval_history,
-        baseline_design_score=baseline_design_score,
-        title="Fixed-Condition Evaluation Score Gain",
-    )
-    save_publication_figure(fig_eval_diag, "results/training_diagnostic_eval", formats=["pdf", "png"])
-    plt.close(fig_eval_diag)
-
-    trajectory = val_result["trajectory"]
-    if trajectory:
-        ld_vals = [step["ld_mean"] for step in trajectory]
-        fig_traj = plot_single_history_publication(
-            values=ld_vals,
-            xlabel="Step",
-            ylabel=r"Lift-to-Drag Ratio $L/D$",
-            title="Optimization Trajectory",
-            baseline_value=float(analysis_env.baseline_ld),
-            baseline_label="Baseline (CST fit of NACA 2412)",
-            moving_average_window=None,
-            show_raw_label=False,
-        )
-        save_publication_figure(fig_traj, "results/optimization_trajectory", formats=["pdf", "png"])
-        plt.close(fig_traj)
-
-    if best_design is not None:
-        baseline_coords = cst_weights_to_airfoil_closed_coords(
-            analysis_env.baseline[: analysis_env.n_weights],
-            analysis_env.baseline[analysis_env.n_weights :],
-        )
-        optimized_coords = cst_weights_to_airfoil_closed_coords(best_design["upper_weights"], best_design["lower_weights"])
-        fig_airfoil = plot_airfoil_geometry_comparison(baseline_coords, optimized_coords)
-        save_publication_figure(fig_airfoil, "results/airfoil_comparison", formats=["pdf", "png"])
-        plt.close(fig_airfoil)
-
-    if full_pareto_front:
-        _, baseline_info = analysis_env.reset(options={"condition": asdict(eval_condition), "random_start": False})
-        baseline_objectives = baseline_info["objectives"]
-        baseline_point = {
-            "ld_mean": float(analysis_env.baseline_ld),
-            "q_area": float(baseline_objectives["q_area"]),
-            "gate_cl": 1.0,
-        }
-        fig_pareto = plot_pareto_ld_q_area(full_pareto_front, baseline_point)
-        save_publication_figure(fig_pareto, "results/pareto_front_ld_vs_q_area", formats=["pdf", "png"])
-        plt.close(fig_pareto)
-
-    print("\n========== Conditional PPO + FiLM Summary ==========")
-    print(f"Training condition count: {len(condition_pool)}")
-    print(f"Eval target Cl: {eval_condition.target_cl:.4f}")
-    print(f"Eval weights: L/D={eval_condition.ld_ratio:.3f}, Area={eval_condition.area:.3f}")
-    print(f"Total timesteps: {total_timesteps}")
-    print(f"Episodes: {len(callback.episode_rewards)}")
-    if callback.episode_rewards:
-        print(f"Mean reward (last 100 episodes): {np.mean(callback.episode_rewards[-100:]):.4f}")
-        print(f"Best reward: {np.max(callback.episode_rewards):.4f}")
-
-    if best_design is not None:
-        print("\n========== Reported Best Design ==========")
-        print("(优先输出满足 Cl 门控约束的最高 reward 设计；若没有可行点，则回退到最高 reward 设计)")
-        print(f"Condition = {best_design['condition']}")
-        print(f"Upper CST weights = {best_design['upper_weights']}")
-        print(f"Lower CST weights = {best_design['lower_weights']}")
-        print(f"Reward = {best_design['reward']:.6f}")
-        print(f"Weighted sum = {best_design['weighted_sum']:.6f}")
-        print(f"L/D = {best_design['ld_mean']:.6f}")
-        print(f"Relative L/D improvement = {best_design['ld_normalized']:.6f}")
-        print(f"L/D / baseline = {best_design['ld_ratio_to_baseline']:.6f}")
-        print(f"Area = {best_design['area']:.6f}")
-        print(f"Area score raw = {best_design['area_score_raw']:.6f}")
-        print(f"q_area = {best_design['q_area']:.6f}")
-        print(f"Area distance outside = {best_design['area_distance_outside']:.6f}")
-        print(f"Area error = {best_design['area_error_rel']:.4%}")
-        print(f"Cl (cruise) = {best_design['cl_cruise']:.6f}")
-        print(f"Target Cl = {best_design['target_cl']:.6f}")
-        print(f"Cd (cruise) = {best_design['cd_cruise']:.6f}")
-        print(f"Cl error = {best_design['cl_error_rel']:.4%}")
-        print(f"Gate Cl = {best_design['gate_cl']:.6f}")
-        print(f"Feasible gate = {best_design['is_feasible_gate']}")
-
-    print("\n========== Few-Shot Adaptation Benchmark ==========")
-    print(f"Meta-test task count = {len(meta_test_conditions)}")
-    print(f"Adaptation steps = {adaptation_benchmark['adaptation_steps']}")
-    print(f"From-scratch budget = {adaptation_benchmark['scratch_steps']}")
-    for task in adaptation_benchmark["tasks"]:
-        zero_reward = task["zero_shot"]["episode_reward"]
-        selected_checkpoint = task.get("selected_checkpoint") or task.get("best_few_shot") or task["few_shot"][-1]
-        selected_reward = selected_checkpoint["result"]["episode_reward"]
-        scratch_reward = task["from_scratch"]["result"]["episode_reward"]
-        print(
-            f"{task['condition']['name']}: "
-            f"zero-shot={zero_reward:.6f}, "
-            f"selected({selected_checkpoint.get('protocol', 'few_shot')}@{selected_checkpoint['adaptation_steps']})={selected_reward:.6f}, "
-            f"scratch={scratch_reward:.6f}"
-        )
-    print(f"Pareto rollout conditions = {len(pareto_conditions)}")
-    print(f"Pareto rollouts per condition = {pareto_rollouts_per_condition}")
-    print(f"Pareto front size = {len(full_pareto_front)}")
-    print("Results saved under ./results and model saved under ./models")
+    print(f"Training artifacts saved under {results_dir}")
+    print(f"Model saved as {model_path}.zip")
+    print("See README.md for the matching evaluation command.")
 
 
 if __name__ == "__main__":

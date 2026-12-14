@@ -31,6 +31,67 @@ def _to_serializable(obj):
     return str(obj)
 
 
+def canonical_reward_mode(reward_mode: str) -> str:
+    mode = str(reward_mode or "weighted-sum").strip().lower().replace("_", "-")
+    valid_modes = {"weighted-sum", "tchebycheff", "constrained-ld"}
+    if mode not in valid_modes:
+        raise ValueError(f"Unknown reward_mode '{reward_mode}'. Valid modes: {sorted(valid_modes)}")
+    return mode
+
+
+def canonical_constraint_combination(constraint_combination: str) -> str:
+    mode = str(constraint_combination or "multiplicative").strip().lower().replace("_", "-")
+    aliases = {
+        "multiplicative-gate": "multiplicative",
+        "additive-penalty": "additive",
+    }
+    mode = aliases.get(mode, mode)
+    valid_modes = {"multiplicative", "additive"}
+    if mode not in valid_modes:
+        raise ValueError(
+            f"Unknown constraint_combination '{constraint_combination}'. "
+            f"Valid modes: {sorted(valid_modes)}"
+        )
+    return mode
+
+
+def quality_scalarization_components(
+    ld_quality: float,
+    area_quality: float,
+    ld_weight: float,
+    area_weight: float,
+    reward_mode: str = "weighted-sum",
+) -> Dict[str, float]:
+    """Return bounded weighted-sum and normalized Tchebycheff qualities."""
+
+    mode = canonical_reward_mode(reward_mode)
+    q_ld = float(np.clip(ld_quality, 0.0, 1.0))
+    q_area = float(np.clip(area_quality, 0.0, 1.0))
+    weight_total = float(ld_weight + area_weight)
+    if weight_total <= 0.0:
+        w_ld, w_area = 0.5, 0.5
+    else:
+        w_ld = float(ld_weight / weight_total)
+        w_area = float(area_weight / weight_total)
+
+    weighted_sum = float(np.clip(w_ld * q_ld + w_area * q_area, 0.0, 1.0))
+    tchebycheff_weight_scale = float(max(w_ld, w_area, 1e-12))
+    tchebycheff_deviation = float(
+        max(w_ld * (1.0 - q_ld), w_area * (1.0 - q_area))
+        / tchebycheff_weight_scale
+    )
+    tchebycheff_quality = float(np.clip(1.0 - tchebycheff_deviation, 0.0, 1.0))
+    scalarized_quality = tchebycheff_quality if mode == "tchebycheff" else weighted_sum
+    return {
+        "weighted_sum": weighted_sum,
+        "weighted_quality": weighted_sum,
+        "tchebycheff_weight_scale": tchebycheff_weight_scale,
+        "tchebycheff_deviation": tchebycheff_deviation,
+        "tchebycheff_quality": tchebycheff_quality,
+        "scalarized_quality": float(scalarized_quality),
+    }
+
+
 @dataclass
 class ObjectiveWeights:
     ld_ratio: float = 0.70
@@ -48,7 +109,7 @@ class EpisodeCondition:
     target_cl: float
     ld_ratio: float = 0.70
     area: float = 0.30
-    area_min_ratio: float = 0.98
+    area_min_ratio: float = 1.01
     area_max_ratio: float = 1.03
     name: str = ""
 
@@ -73,28 +134,33 @@ class MultiObjectiveAirfoilEnv(gym.Env):
     State observation (compact):
         [14 CST params,
          cl_error_rel,
-         q_ld,
-         q_area,
-         area_distance_outside]
+         ld_quality,
+         area_quality,
+         area_distance_outside,
+         best_design_score_normalized]
 
-    Condition observation:
-        [target_cl, w_ld, w_area, area_min_ratio, area_max_ratio]
+    Condition observation (normalized around the formal training support):
+        [target_cl_scale, L/D preference, target_area_ratio]
+        The 135-condition training grid maps every component to [-1, 1].
 
-    Design score:
-        design_score = gate_cl * weighted_sum
+    Normalized scalarized quality is either the legacy weighted sum or the
+    normalized Tchebycheff achievement quality selected by reward_mode.
+
+    Default design score:
+        design_score = reward_high * gate_cl * gate_area
+                       * (quality_floor + (1-quality_floor) * scalarized_quality)
+
+    Optional additive-constraint design score:
+        design_score = reward_high
+                       * (quality_floor + (1-quality_floor) * scalarized_quality)
+                       - lambda_cl * normalized_cl_violation
+                       - lambda_area * normalized_area_violation
 
     PPO step reward:
         positive best-so-far design-score improvement plus terminal best-score bonus.
 
-    with:
-        q_ld   = raw L/D after log1p + robust quantile normalization, mapped to [-2, 1]
-        q_area = inside interval: larger area is better,
-                 outside interval: smoothly decays, range roughly (-2, 1]
-
-    Notes:
-        1. 面积项 q_area 保持原样。
-        2. L/D 项不再使用相对 baseline 的线性提升，而是映射到和 q_area 一致的 [-2, 1]。
-        3. 如果气动求解返回无效值，则 reward 直接给 invalid_aero_penalty，避免 NaN 污染训练。
+    with both ld_quality and area_quality bounded to [0, 1]. The Cl gate
+    uses tolerance-normalized violation and retains a small nonzero floor.
     """
 
     metadata = {"render_modes": []}
@@ -103,11 +169,14 @@ class MultiObjectiveAirfoilEnv(gym.Env):
         self,
         weights: ObjectiveWeights | None = None,
         pareto_tracking: bool = True,
-        gamma_cl: float = 80.0,
+        gamma_cl: float = 1.0,
+        cl_gate_power: float = 2.0,
+        cl_gate_min: float = 0.05,
         cl_tolerance_rel: float = 0.02,
-        area_min_ratio: float = 0.98,
+        area_min_ratio: float = 1.01,
         area_max_ratio: float = 1.03,
-        area_score_scale: float = 0.20,
+        area_score_scale: float = 1.00,
+        area_gate_min: float = 0.05,
         area_reward_low: float = 30.0,
         area_reward_high: float = 50.0,
         area_reward_outside_max: float = 25.0,
@@ -117,7 +186,11 @@ class MultiObjectiveAirfoilEnv(gym.Env):
         q_area_constraint_floor: float = 49.0,
         alpha_ld: float = 1.0,
         alpha_area: float = 1.0,
-        design_alpha_index: int = 1,
+        design_score_quality_floor: float = 0.50,
+        constraint_combination: str = "multiplicative",
+        cl_violation_penalty: float = 25.0,
+        area_violation_penalty: float = 25.0,
+        design_alpha_index: int = 0,
         track_only_feasible: bool = True,
         max_steps: int = 40,
         early_stop_patience: int = 8,
@@ -128,6 +201,7 @@ class MultiObjectiveAirfoilEnv(gym.Env):
         coord_points_per_side: int = 121,
         condition_pool: Optional[Sequence[EpisodeCondition | Dict]] = None,
         sample_condition_on_reset: Optional[bool] = None,
+        balanced_condition_sampling: bool = False,
         include_condition_in_observation: bool = True,
         param_margin: float = 0.08,
         action_scale: float = 0.01,
@@ -138,31 +212,40 @@ class MultiObjectiveAirfoilEnv(gym.Env):
         ld_log_q95: float = 4.80,
         ld_clip_max: float = 1.0e4,
         invalid_aero_penalty: float = -50.0,
+        retain_solution_history: bool = True,
     ):
         super().__init__()
 
         self.weights = weights or ObjectiveWeights()
         self.pareto_tracking = bool(pareto_tracking)
         self.track_only_feasible = bool(track_only_feasible)
-        self.gamma_cl = float(gamma_cl)
+        self.gamma_cl = float(max(gamma_cl, 0.0))
+        self.cl_gate_power = float(cl_gate_power)
+        if not np.isfinite(self.cl_gate_power) or self.cl_gate_power <= 0.0:
+            raise ValueError("cl_gate_power must be finite and positive")
+        self.cl_gate_min = float(np.clip(cl_gate_min, 0.0, 1.0))
         self.cl_tolerance_rel = float(cl_tolerance_rel)
         self.area_min_ratio = float(area_min_ratio)
         self.area_max_ratio = float(area_max_ratio)
         self.area_score_scale = float(max(area_score_scale, 1e-6))
+        self.area_gate_min = float(np.clip(area_gate_min, 0.0, 1.0))
         self.area_reward_low = float(area_reward_low)
         self.area_reward_high = float(max(area_reward_high, area_reward_low + 1e-6))
         self.area_reward_outside_max = float(max(0.0, min(area_reward_outside_max, self.area_reward_low - 1e-6)))
         self.area_reward_inside_gamma = float(max(area_reward_inside_gamma, 1e-6))
         self.area_reward_objective_cap = None if area_reward_objective_cap is None else float(area_reward_objective_cap)
-        self.reward_mode = str(reward_mode or "weighted_sum").strip().lower().replace("_", "-")
-        valid_reward_modes = {"weighted-sum", "weighted_sum", "constrained-ld"}
-        if self.reward_mode == "weighted_sum":
-            self.reward_mode = "weighted-sum"
-        if self.reward_mode not in valid_reward_modes:
-            raise ValueError(f"Unknown reward_mode '{reward_mode}'. Valid modes: {sorted(valid_reward_modes)}")
+        self.reward_mode = canonical_reward_mode(reward_mode)
         self.q_area_constraint_floor = float(q_area_constraint_floor)
         self.alpha_ld = float(alpha_ld)
         self.alpha_area = float(alpha_area)
+        self.design_score_quality_floor = float(np.clip(design_score_quality_floor, 0.0, 1.0))
+        self.constraint_combination = canonical_constraint_combination(constraint_combination)
+        self.cl_violation_penalty = float(cl_violation_penalty)
+        self.area_violation_penalty = float(area_violation_penalty)
+        if not np.isfinite(self.cl_violation_penalty) or self.cl_violation_penalty < 0.0:
+            raise ValueError("cl_violation_penalty must be finite and non-negative")
+        if not np.isfinite(self.area_violation_penalty) or self.area_violation_penalty < 0.0:
+            raise ValueError("area_violation_penalty must be finite and non-negative")
         self.design_alpha_index = int(design_alpha_index)
         self.max_steps = int(max_steps)
         self.early_stop_patience = int(max(0, early_stop_patience))
@@ -205,20 +288,37 @@ class MultiObjectiveAirfoilEnv(gym.Env):
             dtype=np.float32,
         )
 
-        self.cruise_alphas = np.array([0.0, 4.0, 8.0], dtype=np.float32)
+        # The optimization objective is explicitly single-point L/D at 4 degrees.
+        # Off-design polar sweeps belong in post-processing, not the training loop.
+        self.cruise_alphas = np.array([4.0], dtype=np.float32)
+        if not (0 <= self.design_alpha_index < len(self.cruise_alphas)):
+            raise ValueError("design_alpha_index is outside cruise_alphas")
+        if not np.isclose(float(self.cruise_alphas[self.design_alpha_index]), 4.0):
+            raise ValueError("The formal optimization objective must use alpha=4 degrees")
 
         self.current_step = 0
         self.params: np.ndarray | None = None
         self.episode_history: List[Dict] = []
         self.pareto_front: List[Dict] = []
         self.all_evaluated_solutions: List[Dict] = []
+        self.retain_solution_history = retain_solution_history
         self.initial_design_score = -np.inf
         self.best_design_score = -np.inf
         self.best_design_objectives: Optional[Dict] = None
         self.best_design_params: Optional[np.ndarray] = None
         self.no_improve_steps = 0
+        self.aero_evaluation_count = 0
+        self.aero_solver_call_count = 0
+        self.aero_failure_count = 0
+        self.aero_source_counts: Dict[str, int] = {}
 
         baseline_objectives = self._evaluate_params(self.baseline)
+        if not bool(baseline_objectives.get("aero_valid", False)):
+            reason = baseline_objectives.get("aero_failure_reason", "unknown aerodynamic failure")
+            raise RuntimeError(
+                "Baseline XFOIL evaluation failed; refusing to initialize a formal "
+                f"training environment. Reason: {reason}"
+            )
         self.baseline_cl = float(baseline_objectives["cl_cruise"]) if np.isfinite(baseline_objectives["cl_cruise"]) else 0.0
         self.target_cl = float(self.baseline_cl)
         self.baseline_ld = float(baseline_objectives["ld_mean"]) if np.isfinite(baseline_objectives["ld_mean"]) else 1.0
@@ -241,11 +341,15 @@ class MultiObjectiveAirfoilEnv(gym.Env):
         if sample_condition_on_reset is None:
             sample_condition_on_reset = len(self.condition_pool) > 0
         self.sample_condition_on_reset = bool(sample_condition_on_reset)
+        self.balanced_condition_sampling = bool(balanced_condition_sampling)
+        self._condition_order = np.empty(0, dtype=np.int64)
+        self._condition_cursor = 0
+        self.condition_sample_counts = np.zeros(len(self.condition_pool), dtype=np.int64)
 
         self._apply_condition(self.current_condition)
 
-        self.state_obs_dim = 2 * self.n_weights + 4
-        self.condition_dim = 5 if self.include_condition_in_observation else 0
+        self.state_obs_dim = 2 * self.n_weights + 5
+        self.condition_dim = 3 if self.include_condition_in_observation else 0
         obs_dim = self.state_obs_dim + self.condition_dim
         obs_low = np.full(obs_dim, -10.0, dtype=np.float32)
         obs_high = np.full(obs_dim, 10.0, dtype=np.float32)
@@ -330,15 +434,11 @@ class MultiObjectiveAirfoilEnv(gym.Env):
             y = np.r_[y, y[0]]
         return float(0.5 * abs(np.sum(x[:-1] * y[1:] - y[:-1] * x[1:])))
 
-    def _normalize_ld_to_area_range(self, ld_mean: float) -> Tuple[float, float, float]:
+    def _normalize_ld_quality(self, ld_mean: float) -> Tuple[float, float, float]:
         """
-        把原始 L/D 映射到 [-2, 1]：
-            1) 非法值/非正值 -> 直接给最差值 -2
-            2) 对 L/D 做 log1p 压缩
-            3) 按 [q05, q95] 做 robust 归一化到 [0,1]
-            4) 再映射到 [-2,1]
-        返回:
-            q_ld, ld_norm01, ld_log
+        Robustly normalize raw L/D. ``ld_norm01`` is the formal [0, 1]
+        training quality; ``q_ld_legacy`` preserves the historical 0-50
+        reporting scale for existing analysis artifacts.
         """
         if ld_mean is None or (not np.isfinite(ld_mean)) or ld_mean <= 0.0:
             return float(self.reward_low), 0.0, float("nan")
@@ -409,27 +509,47 @@ class MultiObjectiveAirfoilEnv(gym.Env):
     def set_condition_pool(self, condition_pool: Sequence[EpisodeCondition | Dict], sample_on_reset: bool = True):
         self.condition_pool = [self._canonicalize_condition(cond) for cond in condition_pool]
         self.sample_condition_on_reset = bool(sample_on_reset)
+        self._condition_order = np.empty(0, dtype=np.int64)
+        self._condition_cursor = 0
+        self.condition_sample_counts = np.zeros(len(self.condition_pool), dtype=np.int64)
+
+    def _reset_balanced_condition_order(self) -> None:
+        self._condition_order = np.empty(0, dtype=np.int64)
+        self._condition_cursor = 0
+
+    def _next_condition_index(self) -> int:
+        rng = getattr(self, "np_random", np.random.default_rng())
+        if not self.balanced_condition_sampling:
+            return int(rng.integers(0, len(self.condition_pool)))
+        if self._condition_cursor >= len(self._condition_order):
+            self._condition_order = np.asarray(rng.permutation(len(self.condition_pool)), dtype=np.int64)
+            self._condition_cursor = 0
+        idx = int(self._condition_order[self._condition_cursor])
+        self._condition_cursor += 1
+        return idx
 
     def sample_condition(self) -> EpisodeCondition:
         if not self.condition_pool:
             self.current_condition_index = None
             return self._apply_condition(self.current_condition)
-        rng = getattr(self, "np_random", np.random.default_rng())
-        idx = int(rng.integers(0, len(self.condition_pool)))
+        idx = self._next_condition_index()
         self.current_condition_index = idx
+        self.condition_sample_counts[idx] += 1
         return self._apply_condition(self.condition_pool[idx])
 
     def _get_condition_vector(self) -> np.ndarray:
         if not self.include_condition_in_observation:
             return np.zeros(0, dtype=np.float32)
-        w_ld, w_area = self.current_condition.normalized_weights()
+        w_ld, _ = self.current_condition.normalized_weights()
+        target_cl_scale = float(self.current_condition.target_cl) / max(abs(self.baseline_cl), self._eps)
+        area_target_ratio = 0.5 * (
+            float(self.current_condition.area_min_ratio) + float(self.current_condition.area_max_ratio)
+        )
         return np.array(
             [
-                float(self.current_condition.target_cl),
-                float(w_ld),
-                float(w_area),
-                float(self.current_condition.area_min_ratio),
-                float(self.current_condition.area_max_ratio),
+                (target_cl_scale - 1.00) / 0.04,
+                (float(w_ld) - 0.50) / 0.40,
+                (area_target_ratio - 1.02) / 0.01,
             ],
             dtype=np.float32,
         )
@@ -447,11 +567,27 @@ class MultiObjectiveAirfoilEnv(gym.Env):
         coords = self._coords_for_solver(params)
 
         try:
-            cls_cruise, cds_cruise, lds_cruise = aero_score_multi_coords(coords, alphas=self.cruise_alphas)
+            cls_cruise, cds_cruise, lds_cruise, aero_metadata = aero_score_multi_coords(
+                coords,
+                alphas=self.cruise_alphas,
+                reynolds=1.0e6,
+                mach=0.0,
+                return_metadata=True,
+            )
+            self.aero_evaluation_count += 1
+            self.aero_solver_call_count += len(aero_metadata)
+            for item in aero_metadata:
+                source = str(item.get("source", "unknown"))
+                self.aero_source_counts[source] = self.aero_source_counts.get(source, 0) + 1
             cls_cruise = np.asarray(cls_cruise, dtype=float)
             cds_cruise = np.asarray(cds_cruise, dtype=float)
             lds_cruise = np.asarray(lds_cruise, dtype=float)
-        except Exception:
+        except Exception as exc:
+            self.aero_evaluation_count += 1
+            self.aero_solver_call_count += len(self.cruise_alphas)
+            self.aero_failure_count += 1
+            aero_metadata = []
+            aero_failure_reason = f"{type(exc).__name__}: {exc}"
             cls_cruise = np.full(len(self.cruise_alphas), np.nan, dtype=float)
             cds_cruise = np.full(len(self.cruise_alphas), np.nan, dtype=float)
             lds_cruise = np.full(len(self.cruise_alphas), np.nan, dtype=float)
@@ -479,7 +615,7 @@ class MultiObjectiveAirfoilEnv(gym.Env):
 
         area = self._polygon_area(coords)
 
-        q_ld, ld_norm01, ld_log = self._normalize_ld_to_area_range(ld_mean)
+        q_ld, ld_norm01, ld_log = self._normalize_ld_quality(ld_mean)
 
         baseline_ld = max(float(getattr(self, "baseline_ld", 1.0)), 1e-8)
         if np.isfinite(ld_mean):
@@ -495,16 +631,85 @@ class MultiObjectiveAirfoilEnv(gym.Env):
             "cl_cruise": float(cl_cruise),
             "cd_cruise": float(cd_cruise),
             "ld_mean": float(ld_mean),
+            "ld_at_design_alpha": float(ld_design_alpha),
             "ld_design_alpha": float(ld_design_alpha),
             "ld_multi_alpha_mean": float(ld_multi_alpha_mean),
             "design_alpha": float(design_alpha),
-            "ld_normalized": float(q_ld),             # 现在它就是 q_ld，范围 [-2,1]
-            "ld_norm01": float(ld_norm01),            # 辅助记录，范围 [0,1]
-            "ld_log": float(ld_log),                  # 辅助记录
+            "reynolds": 1.0e6,
+            "mach": 0.0,
+            "aero_metadata": _to_serializable(aero_metadata),
+            "aero_failure_reason": locals().get("aero_failure_reason", ""),
+            "aero_evaluation_count": int(self.aero_evaluation_count),
+            "aero_solver_call_count": int(self.aero_solver_call_count),
+            "aero_failure_count": int(self.aero_failure_count),
+            "aero_source_counts": dict(self.aero_source_counts),
+            "ld_normalized": float(q_ld),  # Historical 0-50 reporting scale.
+            "ld_norm01": float(ld_norm01),
+            "ld_quality": float(ld_norm01),
+            "ld_log": float(ld_log),
             "ld_ratio_to_baseline": float(ld_ratio_to_baseline),
             "ld_relative_improvement": float(ld_relative_improvement),
             "area": float(area),
             "aero_valid": bool(aero_valid),
+        }
+
+    def _cl_gate_from_error(self, cl_error_rel: float) -> Tuple[float, float, float]:
+        """Return (gate, raw violation, tolerance-normalized violation)."""
+        if not np.isfinite(cl_error_rel):
+            return 0.0, float("inf"), float("inf")
+        cl_error_abs = abs(float(cl_error_rel))
+        cl_violation = max(0.0, cl_error_abs - self.cl_tolerance_rel)
+        cl_violation_normalized = cl_violation / max(self.cl_tolerance_rel, self._eps)
+        gate = self.cl_gate_min + (1.0 - self.cl_gate_min) * np.exp(
+            -self.gamma_cl * cl_violation_normalized**self.cl_gate_power
+        )
+        return float(gate), float(cl_violation), float(cl_violation_normalized)
+
+    def _area_quality_from_score(self, q_area: float) -> float:
+        """Map the raw area score to a bounded quality in [0, 1]."""
+        span = max(self.area_reward_high - self.area_reward_low, self._eps)
+        return float(np.clip((float(q_area) - self.area_reward_low) / span, 0.0, 1.0))
+
+    def _target_area_components(self, area: float) -> Dict[str, float | bool]:
+        """Score closeness to the requested area centre and gate interval violations.
+
+        The interval midpoint is the preferred structural-area target.  The
+        interval itself remains an engineering constraint independent of the
+        user-supplied objective weights.  A small gate floor preserves a
+        learning signal for conditions whose initial design is far outside.
+        """
+
+        interval = max(self.area_interval, self._eps)
+        half_width = max(0.5 * interval, self._eps)
+        target_error_normalized = (float(area) - self.area_center) / half_width
+        target_error_abs = abs(target_error_normalized)
+        area_feasible = bool(target_error_abs <= 1.0 + 1e-12)
+        distance_outside = max(0.0, target_error_abs - 1.0)
+        gate_area = float(
+            self.area_gate_min
+            + (1.0 - self.area_gate_min)
+            * np.exp(-((distance_outside / self.area_score_scale) ** 2))
+        )
+
+        target_quality = float(np.clip(1.0 - target_error_normalized**2, 0.0, 1.0))
+        if area_feasible:
+            q_area = float(
+                self.area_reward_low
+                + (self.area_reward_high - self.area_reward_low) * target_quality
+            )
+        else:
+            q_area = float(self.area_reward_outside_max * gate_area)
+
+        return {
+            "area_target": float(self.area_center),
+            "area_half_width": float(half_width),
+            "area_target_error_normalized": float(target_error_normalized),
+            "area_target_error_abs": float(target_error_abs),
+            "area_distance_outside": float(distance_outside),
+            "area_feasible": bool(area_feasible),
+            "gate_area": float(gate_area),
+            "q_area": float(q_area),
+            "area_quality": float(self._area_quality_from_score(q_area)),
         }
 
     def _evaluate_objectives(self) -> Dict[str, float]:
@@ -513,12 +718,12 @@ class MultiObjectiveAirfoilEnv(gym.Env):
         cl_cruise = float(objectives["cl_cruise"])
         if np.isfinite(cl_cruise):
             cl_error_rel = (cl_cruise - self.target_cl) / max(abs(self.target_cl), 1e-8)
-            cl_violation = max(0.0, abs(cl_error_rel) - self.cl_tolerance_rel)
-            gate_cl = float(np.exp(-self.gamma_cl * cl_violation**2))
+            gate_cl, cl_violation, cl_violation_normalized = self._cl_gate_from_error(cl_error_rel)
             is_feasible_gate = bool(cl_violation <= 0.0)
         else:
             cl_error_rel = float("inf")
             cl_violation = float("inf")
+            cl_violation_normalized = float("inf")
             gate_cl = 0.0
             is_feasible_gate = False
 
@@ -528,36 +733,36 @@ class MultiObjectiveAirfoilEnv(gym.Env):
         area_center_offset = (area - self.area_center) / interval
         area_low_violation = max(0.0, (self.area_min - area) / interval)
         area_high_violation = max(0.0, (area - self.area_max) / interval)
-        area_distance_outside = max(area_low_violation, area_high_violation)
-
-        if area < self.area_min:
-            d = area_low_violation
-            smooth = float(np.exp(-((d / self.area_score_scale) ** 2)))
-            q_area = float(self.area_reward_outside_max * smooth)
-        elif area <= self.area_max:
-            inside_progress = float(np.clip((area - self.area_min) / interval, 0.0, 1.0))
-            q_area = float(
-                self.area_reward_low
-                + (self.area_reward_high - self.area_reward_low)
-                * (inside_progress ** self.area_reward_inside_gamma)
-            )
-        else:
-            d = area_high_violation
-            smooth = float(np.exp(-((d / self.area_score_scale) ** 2)))
-            q_area = float(self.area_reward_outside_max * smooth)
+        area_components = self._target_area_components(area)
+        area_distance_outside = float(area_components["area_distance_outside"])
+        q_area = float(area_components["q_area"])
         area_score_raw = float(q_area / max(self.area_reward_high, self._eps))
+        area_quality = float(area_components["area_quality"])
 
         w_ld, w_area = self.weights.normalized()
         objectives.update(
             {
                 "cl_error_rel": float(cl_error_rel),
                 "cl_violation": float(cl_violation),
+                "cl_violation_normalized": float(cl_violation_normalized),
                 "gate_cl": float(gate_cl),
-                "gate_total": float(gate_cl),
+                "gate_area": float(area_components["gate_area"]),
+                "gate_total": float(gate_cl * float(area_components["gate_area"])),
+                "is_cl_feasible": bool(is_feasible_gate),
                 "is_feasible_gate": bool(is_feasible_gate),
+                "is_area_feasible": bool(area_components["area_feasible"]),
+                "is_engineering_feasible": bool(is_feasible_gate and bool(area_components["area_feasible"])),
                 "target_cl": float(self.target_cl),
                 "area_min": float(self.area_min),
                 "area_max": float(self.area_max),
+                "area_target": float(area_components["area_target"]),
+                "area_target_ratio": float(self.area_center / max(abs(self.baseline_area), self._eps)),
+                "area_half_width": float(area_components["area_half_width"]),
+                "area_half_width_ratio": float(
+                    float(area_components["area_half_width"]) / max(abs(self.baseline_area), self._eps)
+                ),
+                "area_target_error_normalized": float(area_components["area_target_error_normalized"]),
+                "area_target_error_abs": float(area_components["area_target_error_abs"]),
                 "area_min_ratio": float(self.area_min_ratio),
                 "area_max_ratio": float(self.area_max_ratio),
                 "area_position": float(area_position),
@@ -566,9 +771,11 @@ class MultiObjectiveAirfoilEnv(gym.Env):
                 "area_high_violation": float(area_high_violation),
                 "area_distance_outside": float(area_distance_outside),
                 "area_score_raw": float(area_score_raw),
+                "area_quality": float(area_quality),
                 "area_reward_low": float(self.area_reward_low),
                 "area_reward_high": float(self.area_reward_high),
                 "area_reward_outside_max": float(self.area_reward_outside_max),
+                "area_gate_min": float(self.area_gate_min),
                 "area_reward_inside_gamma": float(self.area_reward_inside_gamma),
                 "q_area": float(q_area),
                 "area_error_rel": float((area - self.baseline_area) / max(abs(self.baseline_area), 1e-8)),
@@ -580,15 +787,20 @@ class MultiObjectiveAirfoilEnv(gym.Env):
         return objectives
 
     def _get_observation(self, objectives: Dict) -> np.ndarray:
+        best_score = float(getattr(self, "best_design_score", 0.0))
+        if not np.isfinite(best_score):
+            best_score = 0.0
+        best_score_normalized = float(np.clip(best_score / max(self.reward_high, self._eps), -10.0, 10.0))
         state_obs = np.concatenate(
             [
                 self.params.astype(np.float32),
                 np.array(
                     [
                         objectives["cl_error_rel"] if np.isfinite(objectives["cl_error_rel"]) else 10.0,
-                        objectives["ld_normalized"],          # 现在这里是 q_ld
-                        objectives["q_area"],
+                        objectives["ld_norm01"],
+                        objectives["area_quality"],
                         objectives["area_distance_outside"],
+                        best_score_normalized,
                     ],
                     dtype=np.float32,
                 ),
@@ -638,13 +850,24 @@ class MultiObjectiveAirfoilEnv(gym.Env):
     def _calculate_reward(self, objectives: Dict) -> Tuple[float, Dict[str, float]]:
         w_ld, w_area = self.weights.normalized()
 
-        ld_term = self.alpha_ld * float(objectives["ld_normalized"])   # 已经在 [-2,1]
+        ld_quality = float(np.clip(objectives["ld_norm01"], 0.0, 1.0))
         q_area_objective = float(objectives["q_area"])
         if self.area_reward_objective_cap is not None:
             q_area_objective = min(q_area_objective, float(self.area_reward_objective_cap))
-        area_term = self.alpha_area * q_area_objective
+        area_quality = self._area_quality_from_score(q_area_objective)
+        ld_term = self.alpha_ld * ld_quality
+        area_term = self.alpha_area * area_quality
 
-        weighted_sum = w_ld * ld_term + w_area * area_term
+        scalarization = quality_scalarization_components(
+            ld_quality=float(np.clip(ld_term, 0.0, 1.0)),
+            area_quality=float(np.clip(area_term, 0.0, 1.0)),
+            ld_weight=w_ld,
+            area_weight=w_area,
+            reward_mode=self.reward_mode,
+        )
+        weighted_sum = float(scalarization["weighted_sum"])
+        weighted_quality = float(scalarization["weighted_quality"])
+        scalarized_quality = float(scalarization["scalarized_quality"])
         q_area = float(objectives["q_area"])
         ld_mean = float(objectives["ld_mean"])
         ld_raw_term = ld_mean if np.isfinite(ld_mean) else -100.0
@@ -652,7 +875,21 @@ class MultiObjectiveAirfoilEnv(gym.Env):
         q_area_shortfall = max(0.0, float(self.q_area_constraint_floor) - q_area)
         area_ready = bool(q_area >= float(self.q_area_constraint_floor))
         feasible_cl = bool(objectives["is_feasible_gate"])
-        reward_stage = "weighted_sum"
+        reward_stage = (
+            "normalized_tchebycheff_quality"
+            if self.reward_mode == "tchebycheff"
+            else "normalized_weighted_quality"
+        )
+        design_score_quality = 0.0
+        base_quality = float(
+            self.design_score_quality_floor
+            + (1.0 - self.design_score_quality_floor) * scalarized_quality
+        )
+        unconstrained_design_score = float(self.reward_high * base_quality)
+        cl_penalty = 0.0
+        area_penalty = 0.0
+        constraint_penalty_total = 0.0
+        raw_additive_design_score = unconstrained_design_score
 
         if not bool(objectives["aero_valid"]):
             design_score = float(self.invalid_aero_penalty)
@@ -686,13 +923,34 @@ class MultiObjectiveAirfoilEnv(gym.Env):
                     )
                     reward_stage = "cl_recovery"
             else:
-                design_score = float(objectives["gate_cl"]) * weighted_sum
+                if self.constraint_combination == "additive":
+                    cl_penalty = float(
+                        self.cl_violation_penalty
+                        * max(0.0, float(objectives["cl_violation_normalized"]))
+                    )
+                    area_penalty = float(
+                        self.area_violation_penalty
+                        * max(0.0, float(objectives["area_distance_outside"]))
+                    )
+                    constraint_penalty_total = float(cl_penalty + area_penalty)
+                    raw_additive_design_score = float(
+                        unconstrained_design_score - constraint_penalty_total
+                    )
+                    design_score_quality = base_quality
+                    design_score = float(
+                        max(raw_additive_design_score, self.invalid_aero_penalty + self._eps)
+                    )
+                    reward_stage = f"{reward_stage}_additive_constraints"
+                else:
+                    design_score_quality = float(objectives["gate_total"]) * base_quality
+                    design_score = float(self.reward_high * design_score_quality)
             used_invalid_penalty = False
             if self.add_pareto_bonus and self._is_pareto_improvement(objectives):
                 design_score += self.pareto_bonus
 
         components = {
             "reward_mode": str(self.reward_mode),
+            "constraint_combination": str(self.constraint_combination),
             "reward_stage": str(reward_stage),
             "ld_weight": float(w_ld),
             "area_weight": float(w_area),
@@ -701,6 +959,7 @@ class MultiObjectiveAirfoilEnv(gym.Env):
             "area_max_ratio": float(self.area_max_ratio),
             "alpha_ld": float(self.alpha_ld),
             "alpha_area": float(self.alpha_area),
+            "design_score_quality_floor": float(self.design_score_quality_floor),
 
             # L/D related
             "ld_mean": float(objectives["ld_mean"]),
@@ -709,13 +968,15 @@ class MultiObjectiveAirfoilEnv(gym.Env):
             "design_alpha": float(objectives["design_alpha"]),
             "ld_log": float(objectives["ld_log"]),
             "ld_norm01": float(objectives["ld_norm01"]),
-            "ld_normalized": float(objectives["ld_normalized"]),   # q_ld in [0, 50]
+            "ld_quality": float(ld_quality),
+            "ld_normalized": float(objectives["ld_normalized"]),
             "ld_ratio_to_baseline": float(objectives["ld_ratio_to_baseline"]),
             "ld_relative_improvement": float(objectives["ld_relative_improvement"]),
 
             # Area related
             "q_area": float(objectives["q_area"]),
             "q_area_objective": float(q_area_objective),
+            "area_quality": float(area_quality),
             "q_area_constraint_floor": float(self.q_area_constraint_floor),
             "q_area_shortfall": float(q_area_shortfall),
             "area_ready": bool(area_ready),
@@ -730,13 +991,38 @@ class MultiObjectiveAirfoilEnv(gym.Env):
             "area_position": float(objectives["area_position"]),
             "area_center_offset": float(objectives["area_center_offset"]),
             "area_distance_outside": float(objectives["area_distance_outside"]),
+            "area_target": float(objectives["area_target"]),
+            "area_target_ratio": float(objectives["area_target_ratio"]),
+            "area_half_width_ratio": float(objectives["area_half_width_ratio"]),
+            "area_target_error_normalized": float(objectives["area_target_error_normalized"]),
+            "is_area_feasible": bool(objectives["is_area_feasible"]),
+            "is_engineering_feasible": bool(objectives["is_engineering_feasible"]),
 
             # Reward composition
             "ld_term": float(ld_term),
             "area_term": float(area_term),
             "weighted_sum": float(weighted_sum),
+            "weighted_quality": float(weighted_quality),
+            "tchebycheff_weight_scale": float(scalarization["tchebycheff_weight_scale"]),
+            "tchebycheff_deviation": float(scalarization["tchebycheff_deviation"]),
+            "tchebycheff_quality": float(scalarization["tchebycheff_quality"]),
+            "scalarized_quality": float(scalarized_quality),
+            "base_quality": float(base_quality),
+            "unconstrained_design_score": float(unconstrained_design_score),
+            "cl_violation_penalty_coefficient": float(self.cl_violation_penalty),
+            "area_violation_penalty_coefficient": float(self.area_violation_penalty),
+            "cl_violation_penalty": float(cl_penalty),
+            "area_violation_penalty": float(area_penalty),
+            "constraint_penalty_total": float(constraint_penalty_total),
+            "raw_additive_design_score": float(raw_additive_design_score),
             "gate_cl": float(objectives["gate_cl"]),
+            "gate_area": float(objectives["gate_area"]),
             "gate_total": float(objectives["gate_total"]),
+            "area_gate_min": float(self.area_gate_min),
+            "cl_violation_normalized": float(objectives["cl_violation_normalized"]),
+            "cl_gate_power": float(self.cl_gate_power),
+            "cl_gate_min": float(self.cl_gate_min),
+            "design_score_quality": float(design_score_quality),
             "aero_valid": bool(objectives["aero_valid"]),
             "used_invalid_penalty": bool(used_invalid_penalty),
             "invalid_aero_penalty": float(self.invalid_aero_penalty),
@@ -755,7 +1041,7 @@ class MultiObjectiveAirfoilEnv(gym.Env):
     def _is_trackable_for_pareto(self, objectives: Dict) -> bool:
         if not bool(objectives.get("aero_valid", True)):
             return False
-        return True if not self.track_only_feasible else bool(objectives["is_feasible_gate"])
+        return True if not self.track_only_feasible else bool(objectives.get("is_engineering_feasible", False))
 
     def _dominates(self, a: Dict, b: Dict) -> bool:
         if self._condition_signature(a) != self._condition_signature(b):
@@ -796,6 +1082,8 @@ class MultiObjectiveAirfoilEnv(gym.Env):
 
     def reset(self, *, seed=None, options=None):
         super().reset(seed=seed)
+        if seed is not None:
+            self._reset_balanced_condition_order()
         options = options or {}
         self.current_step = 0
         self.episode_history = []
@@ -823,6 +1111,8 @@ class MultiObjectiveAirfoilEnv(gym.Env):
         objectives = self._evaluate_objectives()
         design_score, reward_components = self._calculate_reward(objectives)
         self.initial_design_score = float(design_score)
+        self._reset_aero_objectives = {key: objectives.get(key) for key in
+                                       ("aero_valid", "aero_metadata", "aero_failure_reason")}
         self.best_design_score = float(design_score)
         self.best_design_objectives = _to_serializable(dict(objectives))
         self.best_design_params = self.params.copy()
@@ -855,7 +1145,6 @@ class MultiObjectiveAirfoilEnv(gym.Env):
         physical_delta = normalized_action * self.action_scale_vec
         self.params = np.clip(self.params + physical_delta, self.param_low, self.param_high)
         objectives = self._evaluate_objectives()
-        obs = self._get_observation(objectives)
         design_score, reward_components = self._calculate_reward(objectives)
         previous_best = float(self.best_design_score)
         if design_score > previous_best + self._eps:
@@ -884,6 +1173,10 @@ class MultiObjectiveAirfoilEnv(gym.Env):
                 "final_reward": float(reward),
             }
         )
+        # The next observation must expose the updated best-so-far score B_t.
+        # Building it before the update above would return a one-step-stale
+        # history feature while the next reward depends on the new B_t.
+        obs = self._get_observation(objectives)
         record = {
             "step": int(self.current_step),
             "params": self.params.tolist(),
@@ -896,7 +1189,8 @@ class MultiObjectiveAirfoilEnv(gym.Env):
             "reward_components": _to_serializable(dict(reward_components)),
         }
         self.episode_history.append(record)
-        self.all_evaluated_solutions.append(record)
+        if self.retain_solution_history:
+            self.all_evaluated_solutions.append(record)
 
         was_pareto_improvement = False
         if self.pareto_tracking:
@@ -919,12 +1213,17 @@ class MultiObjectiveAirfoilEnv(gym.Env):
             "design_score": float(design_score),
             "best_design_score": float(self.best_design_score),
         }
+        info.update(terminated=terminated, truncated=truncated)
+        if self.current_step == 1:
+            info["reset_aero_objectives"] = self._reset_aero_objectives
         return obs, reward, terminated, truncated, info
 
     def get_pareto_front(self) -> List[Dict]:
         return [_to_serializable(dict(item)) for item in self._sort_front(self.pareto_front)]
 
     def recompute_pareto_front(self) -> List[Dict]:
+        if not self.retain_solution_history:
+            raise RuntimeError("Recomputing the front requires retain_solution_history=True")
         rebuilt: List[Dict] = []
         for item in self.all_evaluated_solutions:
             point = _to_serializable(dict(item["objectives"]))
@@ -975,16 +1274,24 @@ class MultiObjectiveAirfoilEnv(gym.Env):
                 "area",
                 "area_position",
                 "area_center_offset",
+                "area_target_ratio",
+                "area_half_width_ratio",
+                "area_target_error_normalized",
                 "area_distance_outside",
                 "area_score_raw",
+                "area_quality",
                 "q_area",
                 "cl_cruise",
                 "cd_cruise",
                 "cl_error_rel",
                 "gate_cl",
+                "gate_area",
                 "gate_total",
                 "aero_valid",
+                "is_cl_feasible",
                 "is_feasible_gate",
+                "is_area_feasible",
+                "is_engineering_feasible",
                 "reward",
                 "params",
                 "condition_name",

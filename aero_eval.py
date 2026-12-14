@@ -36,16 +36,27 @@ def aero_score_coords(coords, alpha=4.0, reynolds=1e6, mach=0.0):
     return cl, cd
 
 
-def aero_score_multi_coords(coords, alphas=None, reynolds=1e6, mach=0.0):
+def aero_score_multi_coords(coords, alphas=None, reynolds=1e6, mach=0.0, return_metadata=False):
     if alphas is None:
         alphas = [0, 2, 4, 6]
-    cls, cds, lds = [], [], []
+    cls, cds, lds, metadata = [], [], [], []
     solver = get_solver()
     for alpha in alphas:
         res = solver.analyze_coords(coords, alpha=alpha, reynolds=reynolds, mach=mach)
         cls.append(res.cl)
         cds.append(res.cd)
         lds.append(res.ld)
+        metadata.append(
+            {
+                "alpha": float(alpha),
+                "source": str(res.source),
+                "converged": bool(res.converged),
+                "reynolds": float(res.reynolds),
+                "mach": float(res.mach),
+            }
+        )
+    if return_metadata:
+        return cls, cds, lds, metadata
     return cls, cds, lds
 
 

@@ -3,7 +3,6 @@ import json
 import os
 import csv
 import math
-import sys
 from dataclasses import asdict
 from typing import Dict, List, Sequence
 
@@ -42,6 +41,16 @@ def parse_args():
         action="store_true",
         help="List valid stage names and aliases, then exit.",
     )
+    parser.add_argument(
+        "--model-path",
+        default="models/reviewer_revision_v9_markov_fix/seed_0/checkpoints/ppo_airfoil_conditional_film_300000_steps.zip",
+        help="Trusted FiLM-PPO checkpoint to analyse.",
+    )
+    parser.add_argument(
+        "--training-history",
+        default="results/reviewer_revision_v9_markov_fix/seed_0/training_history.json",
+        help="Training history for the same run.",
+    )
     return parser.parse_args()
 
 
@@ -65,15 +74,9 @@ def print_stage_list() -> None:
         print(f"  {stage}  (alias: {stage.replace(' ', '-')})")
 
 
-if "--list-stages" in sys.argv[1:] or "--help" in sys.argv[1:] or "-h" in sys.argv[1:]:
-    _args = parse_args()
-    if _args.list_stages:
-        print_stage_list()
-    raise SystemExit(0)
-
-
 import matplotlib.pyplot as plt
 from stable_baselines3 import PPO
+from src.optimization.sb3_checkpoint import load_ppo_checkpoint
 
 from train_rl import (
     FEW_SHOT_DEFAULT_ADAPTATION_STEPS,
@@ -136,7 +139,12 @@ def dominates(a: Dict, b: Dict) -> bool:
 def extract_nondominated_front(records: Sequence[Dict]) -> List[Dict]:
     feasible = [
         row for row in records
-        if bool(row.get("is_feasible_gate", row.get("is_feasible", False)))
+        if bool(
+            row.get(
+                "is_engineering_feasible",
+                row.get("is_feasible_gate", row.get("is_feasible", False)),
+            )
+        )
     ]
     front = []
     for row in feasible:
@@ -226,7 +234,7 @@ def combined_front_contribution(method_fronts: Dict[str, Sequence[Dict]]) -> Dic
                 labelled.append({"method": method, "ld_mean": point[0], "q_area": point[1]})
 
     combined = extract_nondominated_front([
-        {**row, "is_feasible_gate": True}
+        {**row, "is_feasible_gate": True, "is_area_feasible": True, "is_engineering_feasible": True}
         for row in labelled
     ])
     counts = {method: 0 for method in method_fronts}
@@ -349,6 +357,8 @@ def save_records_csv(path: str, rows: Sequence[Dict]):
         "gate_total",
         "cl_error_rel",
         "is_feasible_gate",
+        "is_area_feasible",
+        "is_engineering_feasible",
         "adaptation_steps",
         "validation_score",
         "is_validation_best",
@@ -485,9 +495,11 @@ def collect_design_record(
         "reward": safe_float(item.get("reward")),
         "weighted_sum": safe_float(item.get("weighted_sum")),
         "gate_total": safe_float(item.get("gate_total")),
-        "gate_cl": safe_float(item.get("gate_total")),
+        "gate_cl": safe_float(item.get("gate_cl")),
         "cl_error_rel": safe_float(item.get("cl_error_rel")),
         "is_feasible_gate": bool(item.get("is_feasible_gate", False)),
+        "is_area_feasible": bool(item.get("is_area_feasible", False)),
+        "is_engineering_feasible": bool(item.get("is_engineering_feasible", False)),
         "params": item.get("params"),
     }
 
@@ -595,7 +607,7 @@ def run_weight_scan_pareto(
         "weights": [float(x) for x in weights],
         "stochastic_rollouts_per_weight": int(stochastic_rollouts_per_weight),
         "candidate_count": int(len(candidates)),
-        "feasible_candidate_count": int(sum(1 for row in candidates if row.get("is_feasible_gate"))),
+        "feasible_candidate_count": int(sum(1 for row in candidates if row.get("is_engineering_feasible"))),
         "pareto_front_size": int(len(front)),
         "candidates": candidates,
         "pareto_front": front,
@@ -686,7 +698,9 @@ def run_few_shot_adapted_pareto(
         "zero_shot_candidate_count": int(sum(1 for row in checkpoint_candidates if int(row.get("adaptation_steps", -1)) == 0)),
         "few_shot_checkpoint_candidate_count": int(sum(1 for row in checkpoint_candidates if int(row.get("adaptation_steps", 0)) > 0)),
         "selected_candidate_count": int(len(selected_candidates)),
-        "feasible_candidate_count": int(sum(1 for row in checkpoint_candidates if row.get("is_feasible_gate"))),
+        "feasible_candidate_count": int(
+            sum(1 for row in checkpoint_candidates if row.get("is_engineering_feasible"))
+        ),
         "pareto_front_size": int(len(front)),
         "candidates": checkpoint_candidates,
         "selected_candidates": selected_candidates,
@@ -808,10 +822,10 @@ def main():
 
     os.makedirs("results", exist_ok=True)
 
-    model_path = "models/ppo_airfoil_conditional_film"
+    model_path = args.model_path
     if not os.path.exists(model_path + ".zip") and not os.path.exists(model_path):
         raise FileNotFoundError(
-            "Trained model not found. Run train_rl.py first to create models/ppo_airfoil_conditional_film.zip"
+            f"Trained model not found at {model_path}. Specify --model-path."
         )
 
     setup_env = make_env(sample_condition_on_reset=False, training=False)
@@ -823,7 +837,7 @@ def main():
     analysis_env = make_env(condition_pool=[eval_condition], sample_condition_on_reset=False, training=False)
     eval_env = make_env(condition_pool=[eval_condition], sample_condition_on_reset=False, training=False)
     film_policy_kwargs = build_film_policy_kwargs(analysis_env, features_dim=128, hidden_dim=128, pi_vf_hidden=(128, 128))
-    model = PPO.load(model_path)
+    model = load_ppo_checkpoint(model_path)
 
     stages = selected_stages(args.stage)
     stage_iter = progress_iter(stages, total=len(stages), desc="Post-training stages")
@@ -973,7 +987,7 @@ def main():
             )
 
         elif stage == "figures and summaries":
-            history = load_training_history()
+            history = load_training_history(args.training_history)
             rewards = history.get("episode_rewards", [])
             if rewards:
                 fig_train = plot_single_history_publication(

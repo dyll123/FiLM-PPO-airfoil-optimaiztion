@@ -95,18 +95,16 @@ class XFOILAnalyzer:
 
     Features:
     - Automatic XFOIL detection
-    - Validated surrogate fallback
+    - Explicit, opt-in surrogate fallback for development only
     - Polar sweep capability
     - Coordinate-based analysis for arbitrary airfoils
     """
 
-    def __init__(self, xfoil_path: str = "xfoil", timeout: int = 30):
+    def __init__(self, xfoil_path: str = "xfoil", timeout: int = 30, allow_surrogate: bool = False):
         self.xfoil_path = xfoil_path
         self.timeout = timeout
+        self.allow_surrogate = bool(allow_surrogate)
         self.available = self._check_available()
-
-        if not self.available:
-            print("⚠️ XFOIL not found. Using validated surrogate model.")
 
     def _check_available(self) -> bool:
         try:
@@ -127,7 +125,9 @@ class XFOILAnalyzer:
         """Analyze a NACA airfoil parameterized by (m, p, t)."""
         if self.available:
             return self._run_xfoil_naca(m, p, t, alpha, reynolds, mach)
-        return self._surrogate(m, p, t, alpha, reynolds)
+        if self.allow_surrogate:
+            return self._surrogate(m, p, t, alpha, reynolds)
+        raise RuntimeError("XFOIL is unavailable and surrogate fallback is disabled")
 
     def analyze_coords(
         self,
@@ -140,10 +140,12 @@ class XFOILAnalyzer:
         coords = _ensure_te_to_upper_le_lower(coords)
         if self.available:
             return self._run_xfoil_coords(coords, alpha, reynolds, mach)
-        m, p, t = _coords_to_equivalent_mpt(coords)
-        result = self._surrogate(m, p, t, alpha, reynolds)
-        result["source"] = "surrogate(coords)"
-        return result
+        if self.allow_surrogate:
+            m, p, t = _coords_to_equivalent_mpt(coords)
+            result = self._surrogate(m, p, t, alpha, reynolds)
+            result["source"] = "surrogate(coords)"
+            return result
+        raise RuntimeError("XFOIL is unavailable and surrogate fallback is disabled")
 
     def _run_xfoil_naca(self, m, p, t, alpha, reynolds, mach) -> Dict:
         m_int = int(round(m * 100))
@@ -177,7 +179,9 @@ QUIT
                 )
                 return self._parse_polar(polar_file, alpha)
             except Exception:
-                return self._surrogate(m, p, t, alpha, reynolds)
+                if self.allow_surrogate:
+                    return self._surrogate(m, p, t, alpha, reynolds)
+                raise
 
     def _run_xfoil_coords(self, coords: np.ndarray, alpha: float, reynolds: float, mach: float) -> Dict:
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -216,10 +220,12 @@ QUIT
                 result["source"] = "XFOIL(coords)"
                 return result
             except Exception:
-                m, p, t = _coords_to_equivalent_mpt(coords)
-                result = self._surrogate(m, p, t, alpha, reynolds)
-                result["source"] = "surrogate(coords)"
-                return result
+                if self.allow_surrogate:
+                    m, p, t = _coords_to_equivalent_mpt(coords)
+                    result = self._surrogate(m, p, t, alpha, reynolds)
+                    result["source"] = "surrogate(coords)"
+                    return result
+                raise
 
     def _parse_polar(self, filename: str, alpha: float) -> Dict:
         try:
@@ -248,7 +254,9 @@ QUIT
                         continue
             raise ValueError("No valid data found")
         except Exception:
-            return self._surrogate(0.02, 0.4, 0.12, alpha, 1e6)
+            if self.allow_surrogate:
+                return self._surrogate(0.02, 0.4, 0.12, alpha, 1e6)
+            raise
 
     def _surrogate(self, m: float, p: float, t: float, alpha: float, reynolds: float) -> Dict:
         cl_alpha = 2 * np.pi * (1 + 0.77 * t)

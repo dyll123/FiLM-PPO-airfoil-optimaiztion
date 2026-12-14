@@ -1,8 +1,9 @@
 """Selection helpers for reporting and best-of-N policy inference.
 
-The training reward remains the environment design score.  For few-shot
-reporting, however, we want a stricter engineering selection rule: first pass
-the Cl gate, then keep enough area satisfaction, then prefer the highest L/D.
+Candidate selection uses the same condition-dependent weighted design score as
+training.  Lift and area feasibility are handled as engineering constraints;
+the historical q_area >= 49 threshold is retained only as a reported
+high-target-quality indicator and no longer overrides the requested weights.
 """
 
 from __future__ import annotations
@@ -35,46 +36,59 @@ def constrained_ld_selection_components(
     *,
     q_area_floor: float = DEFAULT_Q_AREA_SELECTION_FLOOR,
 ) -> dict:
-    """Return a scalar rank that prefers feasible, area-ready, high-L/D designs."""
+    """Return a rank that preserves the requested L/D-area preference."""
     if not isinstance(design, Mapping) or not design:
         return {
             "selection_score": -float("inf"),
             "selection_stage": "missing_design",
-            "selection_metric": "feasible_qarea_then_ld",
+            "selection_metric": "engineering_feasible_then_weighted_score",
             "selection_q_area_floor": float(q_area_floor),
             "selection_area_ready": False,
         }
 
     ld = safe_float(design.get("ld_mean"), -float("inf"))
     q_area = safe_float(design.get("q_area"), -float("inf"))
-    reward = safe_float(design.get("reward"), safe_float(design.get("reward_unclipped"), -float("inf")))
+    reward = safe_float(
+        design.get("design_score"),
+        safe_float(design.get("reward"), safe_float(design.get("reward_unclipped"), -float("inf"))),
+    )
     cl_error_abs = abs(safe_float(design.get("cl_error_rel"), float("inf")))
     gate_cl = safe_float(design.get("gate_cl"), safe_float(design.get("gate_total"), 0.0))
     feasible_cl = bool(design.get("is_feasible_gate", False)) and math.isfinite(cl_error_abs)
+    if "is_area_feasible" in design:
+        feasible_area = bool(design.get("is_area_feasible"))
+    else:
+        feasible_area = math.isfinite(q_area) and q_area >= 30.0
+    engineering_feasible = bool(
+        design.get("is_engineering_feasible", feasible_cl and feasible_area)
+    )
     area_ready = math.isfinite(q_area) and q_area >= float(q_area_floor)
     ld_term = ld if math.isfinite(ld) else -100.0
     q_term = q_area if math.isfinite(q_area) else -100.0
     cl_penalty = cl_error_abs if math.isfinite(cl_error_abs) else 10.0
 
-    if feasible_cl and area_ready:
-        score = 1_000_000.0 + ld_term + 0.001 * min(q_term, float(q_area_floor)) - 0.05 * cl_penalty
-        stage = "feasible_area_ready_ld"
+    weighted_score = reward if math.isfinite(reward) else -100.0
+    if engineering_feasible:
+        score = 1_000_000.0 + weighted_score
+        stage = "engineering_feasible_weighted_score"
     elif feasible_cl:
-        reward_term = reward if math.isfinite(reward) else 0.0
-        score = 500_000.0 + reward_term + 0.05 * ld_term + 0.10 * q_term - 5.0 * cl_penalty
-        stage = "feasible_area_recovery"
+        score = 500_000.0 + weighted_score
+        stage = "cl_feasible_area_recovery"
     else:
-        reward_term = reward if math.isfinite(reward) else -100.0
-        score = reward_term - 1_000.0 + 100.0 * gate_cl + 0.01 * q_term + 0.001 * ld_term
+        gate_area = safe_float(design.get("gate_area"), 0.0)
+        score = weighted_score - 1_000.0 + 50.0 * gate_cl + 50.0 * gate_area
         stage = "infeasible_recovery"
 
     return {
         "selection_score": float(score),
         "selection_stage": stage,
-        "selection_metric": "feasible_qarea_then_ld",
+        "selection_metric": "engineering_feasible_then_weighted_score",
         "selection_q_area_floor": float(q_area_floor),
         "selection_area_ready": bool(area_ready),
         "selection_feasible_cl": bool(feasible_cl),
+        "selection_feasible_area": bool(feasible_area),
+        "selection_engineering_feasible": bool(engineering_feasible),
+        "selection_weighted_score": float(weighted_score),
         "selection_ld_mean": float(ld_term),
         "selection_q_area": float(q_term),
         "selection_cl_error_abs": float(cl_penalty),

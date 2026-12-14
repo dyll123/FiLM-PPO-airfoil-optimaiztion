@@ -26,8 +26,9 @@ class AeroCoefficients:
 class AeroSolver:
     """Unified aerodynamic solver interface supporting both NACA params and coordinates."""
 
-    def __init__(self, preferred_solver: str = "auto"):
+    def __init__(self, preferred_solver: str = "xfoil", allow_surrogate: bool = False):
         self.preferred = preferred_solver
+        self.allow_surrogate = bool(allow_surrogate)
         self.solvers = self._detect_solvers()
 
     def _detect_solvers(self) -> Dict[str, bool]:
@@ -39,12 +40,10 @@ class AeroSolver:
         }
 
     def _check_xfoil(self) -> bool:
-        try:
-            import subprocess
-            subprocess.run(["xfoil"], input=b"QUIT\n", capture_output=True, timeout=2)
-            return True
-        except Exception:
-            return False
+        from src.aerodynamics.xfoil_interface import XFOILAnalyzer
+        # Probe once per solver. Each analysis still starts an isolated XFOIL process.
+        self._xfoil = XFOILAnalyzer()
+        return self._xfoil.available
 
     def _check_su2(self) -> bool:
         try:
@@ -55,12 +54,20 @@ class AeroSolver:
             return False
 
     def _select_solver(self) -> str:
-        if self.preferred != "auto" and self.solvers.get(self.preferred, False):
-            return self.preferred
+        if self.preferred != "auto":
+            if self.solvers.get(self.preferred, False):
+                return self.preferred
+            if not self.allow_surrogate:
+                raise RuntimeError(
+                    f"Required aerodynamic solver '{self.preferred}' is unavailable. "
+                    "Surrogate fallback is disabled for reproducible experiments."
+                )
         for solver in ["xfoil", "su2", "pinn", "surrogate"]:
             if self.solvers.get(solver, False):
+                if solver in {"pinn", "surrogate"} and not self.allow_surrogate:
+                    continue
                 return solver
-        return "surrogate"
+        raise RuntimeError("No permitted aerodynamic solver is available")
 
     def analyze(
         self,
@@ -120,9 +127,7 @@ class AeroSolver:
 
     def _run_xfoil(self, m, p, t, alpha, reynolds, mach) -> AeroCoefficients:
         try:
-            from src.aerodynamics.xfoil_interface import XFOILAnalyzer
-            analyzer = XFOILAnalyzer()
-            result = analyzer.analyze(m, p, t, alpha, reynolds, mach)
+            result = self._xfoil.analyze(m, p, t, alpha, reynolds, mach)
             return AeroCoefficients(
                 cl=result["Cl"],
                 cd=result["Cd"],
@@ -135,13 +140,13 @@ class AeroSolver:
                 converged=result.get("converged", True),
             )
         except Exception:
-            return self._run_surrogate(m, p, t, alpha, reynolds)
+            if self.allow_surrogate:
+                return self._run_surrogate(m, p, t, alpha, reynolds)
+            raise
 
     def _run_xfoil_coords(self, coords, alpha, reynolds, mach) -> AeroCoefficients:
         try:
-            from src.aerodynamics.xfoil_interface import XFOILAnalyzer
-            analyzer = XFOILAnalyzer()
-            result = analyzer.analyze_coords(coords, alpha, reynolds, mach)
+            result = self._xfoil.analyze_coords(coords, alpha, reynolds, mach)
             return AeroCoefficients(
                 cl=result["Cl"],
                 cd=result["Cd"],
@@ -154,7 +159,9 @@ class AeroSolver:
                 converged=result.get("converged", True),
             )
         except Exception:
-            return self._run_surrogate_from_coords(coords, alpha, reynolds)
+            if self.allow_surrogate:
+                return self._run_surrogate_from_coords(coords, alpha, reynolds)
+            raise
 
     def _run_su2(self, m, p, t, alpha, reynolds, mach) -> AeroCoefficients:
         try:
@@ -263,7 +270,14 @@ _solver: Optional[AeroSolver] = None
 def get_solver() -> AeroSolver:
     global _solver
     if _solver is None:
-        _solver = AeroSolver()
+        _solver = AeroSolver(preferred_solver="xfoil", allow_surrogate=False)
+    return _solver
+
+
+def configure_solver(preferred_solver: str = "xfoil", allow_surrogate: bool = False) -> AeroSolver:
+    """Configure the global solver; formal experiments must disable fallback."""
+    global _solver
+    _solver = AeroSolver(preferred_solver=preferred_solver, allow_surrogate=allow_surrogate)
     return _solver
 
 
